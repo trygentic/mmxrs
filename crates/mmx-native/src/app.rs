@@ -21,6 +21,29 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Fullscreen, Window, WindowId};
 
 const AUDIO_TARGET_SECS: f64 = 0.050;
+/// Vsync lock (docs/native.md "Frame pacing"): when the window's display
+/// refreshes within this of a whole multiple of the game's rate, each
+/// refresh (or every `k`th) shows exactly one game frame and the audio
+/// resample rate is bent by up to [`LOCK_MAX_BEND`] to keep the ring at
+/// its target, instead of the audio clock deciding how many frames a
+/// refresh shows (0, 1 or 2 as the two clocks drift).
+const LOCK_TOLERANCE: f64 = 0.02;
+const LOCK_MAX_BEND: f64 = 0.005;
+/// Ring error -> bend gain: 8% of the target (4 ms) buys a 0.16% bend.
+const LOCK_GAIN: f64 = 0.02;
+
+struct Lock {
+    /// Refreshes per game frame (1 at 60 Hz for NTSC, 2 at 120 Hz).
+    k: u32,
+    phase: u32,
+    period_ms: f64,
+    /// Redraw-to-redraw interval, smoothed; off the period = not vsync-paced.
+    ema_ms: f64,
+    redraws: u32,
+    last: Instant,
+    /// The audio rate currently set on the game.
+    bent: u32,
+}
 const MAX_CATCHUP: u32 = 4;
 const FAST_FORWARD_STEPS: u32 = 8;
 
@@ -40,6 +63,7 @@ struct App {
     coop: bool,
     players: usize,
     demo_bots: Option<DemoBots>,
+    live_bots: Option<crate::live_bots::LiveBots>,
     vs_bots: Option<crate::vs_bots::VsBots>,
     vs_bot_round_hold: u16,
     demo_survival: bool,
@@ -62,6 +86,8 @@ struct App {
     audio: Option<Audio>,
     gilrs: Option<gilrs::Gilrs>,
     pad_map: keys::PadMap,
+    /// `--pad-devices`: lowercase controller-name fragment pinned to each player.
+    pad_devices: [Option<String>; 4],
     /// macOS GameController pads seen last frame (see `gc_pad`).
     #[cfg(target_os = "macos")]
     gc: Vec<crate::gc_pad::GcPad>,
@@ -81,7 +107,14 @@ struct App {
     acc: f64,
     fps_t: Instant,
     fps_frames: u32,
+    lock: Option<Lock>,
+    /// Without `--pacing vsync` the lock is never taken.
+    lock_off: bool,
+    lock_checked: Instant,
+    lock_retry_at: Instant,
     fps: f64,
+    /// `MMX_PACE=1`: per redraw, print the ms since the last one and the game frames stepped in between (frame pacing).
+    pace: Option<(Instant, u32)>,
     title: String,
     audio_stats: bool,
     /// `--show-fps` / F2: `osd` speed readout.
@@ -113,12 +146,18 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
     crate::gc_pad::monitor_background(true);
     let _ = pad_debug;
     let pad_map = keys::PadMap::parse(args.pad_map.as_deref())?;
+    let pad_devices = match args.pad_devices.as_deref() {
+        Some(s) => crate::cli::parse_pad_devices(s)?,
+        None => Default::default(),
+    };
     let gilrs = gilrs::Gilrs::new()
         .map_err(|e| eprintln!("gamepads: {e}"))
         .ok();
+    let mut present = Vec::new();
     if let Some(g) = &gilrs {
-        for (_, gp) in g.gamepads() {
+        for (id, gp) in g.gamepads() {
             eprintln!("gamepad connected (gilrs): {}", gp.name());
+            present.push((id, gp.name().to_string()));
         }
     }
     let vs_select = (args.vs_mode && !args.vs_bots).then(|| {
@@ -133,6 +172,15 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
             mmx_core::bone_animation::selection_portrait(&game, character)).collect());
         select
     });
+    let mut slots = crate::pad_slots::PadSlots::new(
+        usize::from(args.players.max(if args.coop_local { 2 } else { 1 })),
+        args.vs_mode || args.players > 1 || args.coop_local,
+    );
+    for (i, d) in pad_devices.iter().enumerate() {
+        if d.is_some() {
+            slots.reserve(i);
+        }
+    }
     let mut app = App {
         game,
         scale: args.scale,
@@ -140,6 +188,7 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
         coop: args.vs_mode || args.players > 1 || args.coop_local,
         players: usize::from(args.players.max(if args.coop_local { 2 } else { 1 })),
         demo_bots: args.demo_bots.then(DemoBots::default),
+        live_bots: crate::live_bots::LiveBots::from_env(args)?,
         vs_bots: args.vs_bots.then(crate::vs_bots::VsBots::default),
         vs_bot_round_hold: 0,
         demo_survival: args.demo_survival,
@@ -158,12 +207,10 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
         audio,
         gilrs,
         pad_map,
+        pad_devices,
         #[cfg(target_os = "macos")]
         gc: Vec::new(),
-        slots: crate::pad_slots::PadSlots::new(
-            usize::from(args.players.max(if args.coop_local { 2 } else { 1 })),
-            args.vs_mode || args.players > 1 || args.coop_local,
-        ),
+        slots,
         pad_debug,
         pad_seen: Vec::new(),
         kb: [0; 4],
@@ -175,7 +222,12 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
         acc: 0.0,
         fps_t: Instant::now(),
         fps_frames: 0,
+        lock: None,
+        lock_off: !args.pacing_vsync,
+        lock_checked: Instant::now(),
+        lock_retry_at: Instant::now(),
         fps: 0.0,
+        pace: std::env::var_os("MMX_PACE").map(|_| (Instant::now(), 0)),
         title: String::new(),
         audio_stats: std::env::var_os("MMX_AUDIO_STATS").is_some_and(|v| v == "1"),
         show_fps: args.show_fps,
@@ -184,6 +236,11 @@ pub fn run(mut game: Game, args: &Args, mut net: Option<Net>) -> Result<(), Stri
         vs_select,
         vs_prev_inputs: [0; 4],
     };
+    // Pads already plugged in when the game starts (macOS GameController pads
+    // are pinned as `poll_gc` first sees them).
+    for (id, name) in present {
+        app.pin(PadId::Gilrs(id), &name);
+    }
     event_loop.run_app(&mut app).map_err(|e| e.to_string())
 }
 
@@ -235,6 +292,18 @@ impl App {
             | keys::stick_bits(gp.value(gilrs::Axis::DPadX), gp.value(gilrs::Axis::DPadY))
     }
 
+    /// A controller appeared: if `--pad-devices` pins a player to its name,
+    /// it drives that player from now on. Returns whether it was pinned.
+    fn pin(&mut self, id: PadId, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let Some(slot) = self.pad_devices.iter().position(|d| d.as_deref().is_some_and(|d| lower.contains(d))) else {
+            return false;
+        };
+        self.slots.assign(slot, id);
+        eprintln!("gamepad pinned to P{}: {name}", slot + 1);
+        true
+    }
+
     /// Give a newly used controller the first open local player slot
     /// (`pad_slots`). Single player keeps the last-pressed controller.
     fn claim(&mut self, id: PadId) {
@@ -279,7 +348,12 @@ impl App {
                 {
                     self.claim(PadId::Gilrs(id))
                 }
-                gilrs::EventType::Connected => eprintln!("gamepad connected (gilrs): {name}"),
+                gilrs::EventType::Connected => {
+                    eprintln!("gamepad connected (gilrs): {name}");
+                    if !gc_active {
+                        self.pin(PadId::Gilrs(id), &name);
+                    }
+                }
                 gilrs::EventType::Disconnected => {
                     eprintln!("gamepad disconnected (gilrs): {name}");
                     self.forget(PadId::Gilrs(id));
@@ -311,7 +385,7 @@ impl App {
         for p in &now {
             if !old.iter().any(|o| o.key == p.key) {
                 eprintln!("gamepad connected (GameController): {}", p.name);
-                if p.bits != 0 {
+                if !self.pin(PadId::Gc(p.key), &p.name) && p.bits != 0 {
                     self.claim(PadId::Gc(p.key));
                 }
             }
@@ -346,6 +420,9 @@ impl App {
     }
 
     fn step(&mut self) {
+        if let Some(p) = &mut self.pace {
+            p.1 += 1;
+        }
         if self.vs_select.is_some() {
             let inputs = self.local_inputs();
             let choice = self.vs_select.as_mut().and_then(|select| select.step(inputs));
@@ -386,7 +463,9 @@ impl App {
         if let Some(bots) = self.demo_bots.as_ref() {
             bots.maintain_party(&mut self.game);
         }
-        let inputs = if let Some(bots) = self.vs_bots.as_mut() {
+        let inputs = if let Some(bots) = self.live_bots.as_mut() {
+            bots.pads(&self.game).expect("live Unrest controller failed")
+        } else if let Some(bots) = self.vs_bots.as_mut() {
             bots.pads(&self.game)
         } else if let Some(route) = self.movie_route.as_mut() {
             route.next(&self.game)
@@ -473,6 +552,71 @@ impl App {
         self.audio
             .as_ref()
             .map(|a| (f64::from(a.rate) * AUDIO_TARGET_SECS) as usize)
+    }
+
+    /// Enter or leave the vsync lock (once a second: the window may have
+    /// moved to another display). Only with an audio device, offline, in
+    /// game, at normal speed.
+    fn update_lock(&mut self, now: Instant) {
+        let want = !self.lock_off && self.audio.is_some() && self.net.is_none() && self.vs_select.is_none() && !self.paused && !self.fast && now >= self.lock_retry_at;
+        if !want {
+            self.unlock(None);
+            return;
+        }
+        if self.lock.is_some() || now.duration_since(self.lock_checked) < Duration::from_secs(1) {
+            return;
+        }
+        self.lock_checked = now;
+        let Some(hz) = self.window.as_ref().and_then(|w| w.current_monitor()).and_then(|m| m.refresh_rate_millihertz()).map(|m| f64::from(m) / 1000.0) else { return };
+        let fps = self.game.fps();
+        let k = (hz / fps).round();
+        if k < 1.0 || ((hz / k - fps) / fps).abs() > LOCK_TOLERANCE {
+            return;
+        }
+        let rate = self.audio.as_ref().map_or(0, |a| a.rate);
+        self.lock = Some(Lock { k: k as u32, phase: 0, period_ms: 1000.0 / hz, ema_ms: 1000.0 / hz, redraws: 0, last: now, bent: rate });
+        self.acc = 0.0;
+        eprintln!("pacing: vsync lock, {hz:.3} Hz display, one game frame per {k} refresh(es)");
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn unlock(&mut self, reason: Option<&str>) {
+        let Some(l) = self.lock.take() else { return };
+        if let Some(a) = &self.audio {
+            if l.bent != a.rate {
+                self.game.set_audio_rate(a.rate);
+            }
+        }
+        if let Some(r) = reason {
+            eprintln!("pacing: vsync lock off ({r}); audio clock");
+            self.lock_retry_at = Instant::now() + Duration::from_secs(5);
+        }
+    }
+
+    /// One redraw under the lock: on every `k`th, step a game frame (none
+    /// when the ring is far over its target, two when far under: the
+    /// display is not what the lock assumed) and bend the audio rate.
+    fn lock_redraw(&mut self) {
+        let (Some(target), Some(l)) = (self.audio_target(), self.lock.as_mut()) else { return };
+        l.phase = (l.phase + 1) % l.k;
+        if l.phase != 0 {
+            return;
+        }
+        let depth = self.audio.as_ref().map_or(0, |a| a.depth_now());
+        let n = if depth > 3 * target { 0 } else if depth < target / 5 { 2 } else { 1 };
+        for _ in 0..n {
+            self.step();
+        }
+        let (Some(a), Some(l)) = (self.audio.as_ref(), self.lock.as_mut()) else { return };
+        let err = (a.depth_now() as f64 - target as f64) / target as f64;
+        let bend = (err * LOCK_GAIN).clamp(-LOCK_MAX_BEND, LOCK_MAX_BEND);
+        let rate = (f64::from(a.rate) * (1.0 - bend)) as u32;
+        if rate != l.bent {
+            l.bent = rate;
+            self.game.set_audio_rate(rate);
+        }
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
@@ -642,6 +786,9 @@ impl App {
     }
 
     fn draw(&mut self) {
+        if self.lock.is_some() {
+            self.lock_redraw();
+        }
         let select_screen = self.vs_select.is_some();
         let (px, w, h) = if select_screen { (&[][..], self.tex.0, self.tex.1) } else { self.game.frame() };
         let Some(p) = self.pixels.as_mut() else {
@@ -663,11 +810,7 @@ impl App {
         if let Some(select) = &self.vs_select {
             select.draw(p.frame_mut(), w, h);
         } else {
-            for (dst, &c) in p.frame_mut().chunks_exact_mut(4).zip(&px[..w * h]) {
-                dst.copy_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 0xFF]);
-            }
-            crate::effects::apply(p.frame_mut(), w, h, &self.game, self.dynamic_lighting, self.charge_effects);
-            self.game.draw_ui_rgba(p.frame_mut(), w, h);
+            crate::presentation::prepare(p.frame_mut(), px, w, h, &self.game, self.dynamic_lighting, self.charge_effects);
             self.notice = self.notice.filter(|(_, until)| Instant::now() < *until);
             let speed = self.show_fps.then(|| crate::osd::speed_line(self.fps, self.game.fps()));
             let lines: Vec<&str> = speed.as_deref().into_iter().chain(self.notice.map(|(n, _)| n)).collect();
@@ -689,6 +832,30 @@ impl App {
         if let Err(e) = r {
             eprintln!("render: {e}");
         }
+        // After the present (vsync-paced with `AutoVsync`): the pacing trace,
+        // and under the lock the cadence check and the next redraw.
+        let now = Instant::now();
+        if let Some((t, n)) = &mut self.pace {
+            let ring = self.audio.as_ref().map_or((0, 0), |a| ((a.depth_now() * 1000 / a.rate as usize) as u32, self.lock.as_ref().map_or(a.rate, |l| l.bent)));
+            eprintln!("pace {:.2} {} {} {} {}", now.duration_since(*t).as_secs_f64() * 1e3, n, self.lock.as_ref().map_or("-".to_string(), |l| format!("lock{}", l.k)), ring.0, ring.1);
+            *t = now;
+            *n = 0;
+        }
+        let Some(l) = self.lock.as_mut() else { return };
+        let dt = now.duration_since(l.last).as_secs_f64() * 1e3;
+        l.last = now;
+        l.redraws += 1;
+        l.ema_ms = if l.redraws == 1 { l.period_ms } else { 0.9 * l.ema_ms + 0.1 * dt };
+        // A variable-refresh panel (ProMotion ran 111 redraws/s under a 120 Hz
+        // label) is beyond the audio bend: the audio clock paces it better.
+        if l.redraws > 60 && (l.ema_ms - l.period_ms).abs() > 0.03 * l.period_ms {
+            let why = format!("redraws every {:.1} ms, display period {:.1}", l.ema_ms, l.period_ms);
+            self.unlock(Some(&why));
+            return;
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 }
 
@@ -701,6 +868,15 @@ impl ApplicationHandler for App {
             self.tex.0 as u32 * self.scale,
             self.tex.1 as u32 * self.scale,
         );
+        if self.pace.is_some() {
+            for m in event_loop.available_monitors() {
+                let p = m.position();
+                eprintln!("monitor {:?}: {}x{} at ({}, {}), {:.3} Hz", m.name(), m.size().width, m.size().height, p.x, p.y, m.refresh_rate_millihertz().map_or(0.0, |r| f64::from(r) / 1000.0));
+            }
+        }
+        // ponytail: MMX_MONITOR=N (index in the list above) runs borderless
+        // fullscreen on that display, for pacing tests on another panel.
+        let monitor = std::env::var("MMX_MONITOR").ok().and_then(|v| v.parse::<usize>().ok()).and_then(|i| event_loop.available_monitors().nth(i));
         let attrs = Window::default_attributes()
             .with_title("mmxrs")
             .with_inner_size(winit::dpi::LogicalSize::new(w, h))
@@ -708,6 +884,7 @@ impl ApplicationHandler for App {
                 self.start_fullscreen
                     .then_some(Fullscreen::Borderless(None)),
             );
+        let attrs = match monitor { Some(m) => attrs.with_fullscreen(Some(Fullscreen::Borderless(Some(m)))), None => attrs };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -778,6 +955,7 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
+        self.update_lock(now);
 
         let mut stepped = 0;
         // Online: pump the network every wake-up; once the session is live it
@@ -803,7 +981,7 @@ impl ApplicationHandler for App {
         } else if live {
             if let (true, Some(target)) = (was_live, self.audio_target()) {
                 let mut ticks = 0;
-                while ticks < MAX_CATCHUP && self.audio.as_ref().is_some_and(|a| a.depth() < target)
+                while ticks < MAX_CATCHUP && self.audio.as_ref().is_some_and(|a| a.depth_now() < target)
                 {
                     let n = self.net_tick_audio();
                     ticks += 1;
@@ -832,9 +1010,11 @@ impl ApplicationHandler for App {
                 self.step();
             }
             stepped = FAST_FORWARD_STEPS;
+        } else if self.lock.is_some() {
+            // the display drives the steps: `lock_redraw` from `draw`
         } else if let Some(target) = self.audio_target() {
             // audio clock is the master: top the ring up to ~50 ms
-            while stepped < MAX_CATCHUP && self.audio.as_ref().is_some_and(|a| a.depth() < target) {
+            while stepped < MAX_CATCHUP && self.audio.as_ref().is_some_and(|a| a.depth_now() < target) {
                 self.step();
                 stepped += 1;
             }
@@ -852,11 +1032,12 @@ impl ApplicationHandler for App {
             self.fps = f64::from(self.fps_frames) / secs;
             if let (Some(a), true) = (&self.audio, self.audio_stats) {
                 eprintln!(
-                    "audio: {:.0} samples/s (device {} Hz), ring {} ms, dropped {}, {:.2} fps",
+                    "audio: {:.0} samples/s (device {} Hz), ring {} ms, dropped {}, underruns {}, {:.2} fps",
                     a.pushed.take() as f64 / secs,
                     a.rate,
-                    a.depth() as u64 * 1000 / u64::from(a.rate),
+                    a.depth_now() as u64 * 1000 / u64::from(a.rate),
                     a.dropped.take(),
+                    a.underruns.swap(0, std::sync::atomic::Ordering::Relaxed),
                     self.fps
                 );
             }

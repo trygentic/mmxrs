@@ -63,7 +63,10 @@ fn rom_with(title: &str, chipset: u8, version: u8) -> Vec<u8> {
 }
 
 fn game() -> Game {
-    Game::from_rom(rom_with("MEGAMAN X", 0, 0)).unwrap()
+    let mut game = Game::from_rom(rom_with("MEGAMAN X", 0, 0)).unwrap();
+    // The tiny fixture ROM does not initialize its counters on reset.
+    game.wram_mut().fill(0);
+    game
 }
 
 fn word(g: &Game, i: usize) -> u16 {
@@ -116,6 +119,20 @@ fn rts_trap_replaces_sub() {
     assert!(word(&g, LONG_CTR) > 300);
     let last = g.traplog.last().unwrap();
     assert_eq!((last.addr, last.name), (SUB, "sub"));
+}
+
+#[test]
+fn replacing_trap_table_updates_native_fetch_cache() {
+    let mut g = game();
+    g.traps.register(SUB, "sub", TrapReturn::Rts, mark_202);
+    step(&mut g, 2);
+    g.traps = mmx_core::TrapTable::new();
+    g.traps.register(SUBLONG, "long", TrapReturn::Rtl, mark_212);
+    let before = word(&g, LONG_CTR);
+    step(&mut g, 2);
+    assert_eq!(word(&g, LONG_CTR), before);
+    assert_eq!(g.wram()[0x212], 0xbb);
+    assert!(word(&g, SUB_CTR) > 0);
 }
 
 #[test]

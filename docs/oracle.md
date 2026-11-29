@@ -103,7 +103,7 @@ fixing each difference and re-running.
    everything else and the old ratio, 3197M dies at 17045.
 
 Plus, for movie playback only: `Game::set_allow_opposing_directions(true)`
-in `xtask movie`. 3197M presses Left+Right at frame 14258; jgenesis filtered
+in `xtask movie`. 3197M presses Left+Right at frame 14258; the former jgenesis core filtered
 opposing directions (a d-pad rocker cannot press both, a keyboard can), the
 console itself passes whatever the pad's switches say. Off by default for
 play.

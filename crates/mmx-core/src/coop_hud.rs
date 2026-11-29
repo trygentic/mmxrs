@@ -383,8 +383,8 @@ pub(crate) fn draw_ui_rgba(game: &Game, frame: &mut [u8], width: usize, height: 
             if game.extra_coop[0].p2_hidden { 0 } else { game.extra_coop[0].p2[OFF_HP] & 0x7F },
             if game.extra_coop[1].p2_hidden { 0 } else { game.extra_coop[1].p2[OFF_HP] & 0x7F }];
         let initials = game.player_characters.map(|c| c.label().chars().next().unwrap_or('?').to_ascii_uppercase());
-        draw_four_health_bars_scaled(&mut layer, width, height, hp,
-            game.wram()[ix(ram::MAX_HP)] & 0x7F, initials, scale as u8);
+        draw_party_health_bars_scaled(&mut layer, width, height, hp,
+            game.wram()[ix(ram::MAX_HP)] & 0x7F, initials, scale as u8, right != 0);
     }
     for (dst, colour) in frame.chunks_exact_mut(4).zip(layer) {
         if colour != CLEAR { dst.copy_from_slice(&[(colour >> 16) as u8, (colour >> 8) as u8, colour as u8, 255]); }
@@ -402,6 +402,12 @@ pub fn draw_four_health_bars(pixels: &mut [u32], width: usize, height: usize, hp
 /// the presentation buffer; every original HUD pixel remains a solid block.
 pub fn draw_four_health_bars_scaled(pixels: &mut [u32], width: usize, height: usize,
                                   hp: [u8; 4], max_hp: u8, initials: [char; 4], scale: u8) {
+    draw_party_health_bars_scaled(pixels, width, height, hp, max_hp, initials, scale, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_party_health_bars_scaled(pixels: &mut [u32], width: usize, height: usize,
+                                  hp: [u8; 4], max_hp: u8, initials: [char; 4], scale: u8, boss: bool) {
     let scale = usize::from(scale.max(1));
     if width / scale < 256 || height / scale < 144 || pixels.len() < width * height { return }
     let physical_width = width;
@@ -442,7 +448,10 @@ pub fn draw_four_health_bars_scaled(pixels: &mut [u32], width: usize, height: us
     const BAR_W: usize = 14;
     const SEGMENTS: usize = 32;
     let colours = [0x3DA5FF, 0xFF606C, 0x67DB8D, 0xC28BFF];
-    let xs = [6, 24, width - 38, width - 20];
+    // Reserve the ROM boss meter at the outer right edge, plus one
+    // column of separation from the player meters and their labels.
+    let inset = if boss { 36 } else { 0 };
+    let xs = [6, 24, width - 38 - inset, width - 20 - inset];
     for p in 0..4 {
         let x = xs[p];
         // Metallic cap and border, dark recessed well, then bright segments
@@ -494,6 +503,20 @@ mod tests {
         assert_eq!(at(224, 122), 0xFF675F); // low P3 uses the warning colour
         assert_eq!(at(224, 80), 0x17243A);
         assert_eq!(at(242, 122), 0x17243A); // empty P4
+    }
+
+    #[test]
+    fn four_player_hud_reserves_the_native_boss_column() {
+        for (width,scale) in [(256,1),(528,1),(2112,4)] {
+            let height=224*scale;let marker=0x123456;
+            let mut pixels=vec![marker;width*height];
+            draw_party_health_bars_scaled(&mut pixels,width,height,[32;4],32,['X','Z','S','V'],scale as u8,true);
+            // The original 16-pixel boss sprites sit 24 pixels from the
+            // right edge, including their cap and icon.
+            for y in 8*scale..144*scale {for x in width-24*scale..width-8*scale {
+                assert_eq!(pixels[y*width+x],marker,"player HUD painted over native boss at {x},{y}, scale{scale}");
+            }}
+        }
     }
 
     #[test]

@@ -157,7 +157,15 @@ fn game_scripted(args: &[String]) -> Game {
     // `--pN-character ID` (the roster, mmx_core::Character ids: x, zero, ...).
     for i in 0..4 {
         if let Some(id) = flag(args, &format!("--p{}-character", i + 1)) {
-            g.set_player_character(i, mmx_core::Character::parse(id).unwrap_or_else(|| die(&format!("unknown character {id:?}"))));
+            let character = mmx_core::Character::parse(id).unwrap_or_else(|| die(&format!("unknown character {id:?}")));
+            if character != mmx_core::Character::X
+                && !(character == mmx_core::Character::Zero && g.zero_set().is_some())
+                && !matches!(character, mmx_core::Character::Bass | mmx_core::Character::ProtoMan)
+            {
+                let set = mmx_core::boss_data::extract_x1(g.rom_bytes(), character).unwrap_or_else(|e| die(&format!("{id} sprites: {e}")));
+                g.set_boss_set(character, set);
+            }
+            g.set_player_character(i, character);
         }
     }
     g
@@ -364,6 +372,7 @@ fn bench(args: &[String]) -> i32 {
         }
         g.set_p1_zero(true).unwrap_or_else(|e| die(&format!("--zero: {e}")));
     }
+    eprintln!("emulator: {}", g.backend_identity());
     g.set_audio_rate(48_000);
     let enemies = |g: &Game| {
         let w = g.wram();

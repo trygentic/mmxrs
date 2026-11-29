@@ -182,18 +182,7 @@ fn default_bone_sheets_path() -> String {
     DEFAULT_BONE_SHEETS_PATH.into()
 }
 fn default_vile_sprite_path() -> String {
-    let relative = PathBuf::from(DEFAULT_VILE_SPRITE_PATH);
-    if let Ok(found) = relative.canonicalize() {
-        return found.to_string_lossy().into_owned();
-    }
-    if let Some(binary) = std::env::current_exe().ok() {
-        for parent in binary.ancestors().skip(1).take(4) {
-            if let Ok(found) = parent.join(DEFAULT_VILE_SPRITE_PATH).canonicalize() {
-                return found.to_string_lossy().into_owned();
-            }
-        }
-    }
-    DEFAULT_VILE_SPRITE_PATH.into()
+    String::new()
 }
 
 impl Default for Settings {
@@ -806,6 +795,8 @@ mod tests {
     fn vile_static_sprite_is_passed_without_bone_sheets() {
         let mut s = base();
         s.characters[0] = "vile".into();
+        assert!(s.vile_sprite_path.is_empty());
+        assert!(!build_args(&s).unwrap().contains(&"--vile-sprite".to_string()));
         s.vile_sprite_path = "/private/vile.png".into();
         let args = build_args(&s).unwrap();
         assert!(args.windows(2).any(|w| w == ["--vile-sprite", "/private/vile.png"]));

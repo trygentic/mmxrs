@@ -44,10 +44,11 @@ $('wideGame').addEventListener('change', (e) => {
   e.target.blur();
 });
 // CPU overclock (changes the game; netplay id): the select, or ?overclock=off|1.5|2.
-// auto = 2x with wide gameplay (more enemies alive, more slowdown), else off.
+// auto = 1.5x: one emulated lag frame per 900 against none at 2x, for 18% less
+// CPU per frame (docs/web.md "Performance"); wasm has no headroom to spare.
 let overclock = new URLSearchParams(location.search).get('overclock') || 'auto';
 $('overclock').value = overclock;
-const overclockNow = () => (overclock === 'auto' ? '2' : overclock);
+const overclockNow = () => (overclock === 'auto' ? '1.5' : overclock);
 $('overclock').addEventListener('change', (e) => {
   if (net) {
     e.target.value = overclock;

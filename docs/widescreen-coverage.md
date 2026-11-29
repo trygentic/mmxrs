@@ -145,7 +145,7 @@ ticks the DMA unit; a call sitting on an HDMA start/reload point ran that
 HDMA inside the call, and `CpuSnapshot` did not hold the DMA unit, so the
 real HDMA (and its CPU stall) then never happened at its time. Octopus is
 the stage with HDMA (water). Fix: `CpuSnapshot` holds the DMA unit too
-(`vendor/jgenesis/snes-core/src/api.rs`). Test:
+(in the former jgenesis core). Test:
 `margin_pass_keeps_hdma_timing` (PAL `octopus-start`, 900 frames, every
 WRAM byte every frame; failed at frame 91 before the fix). After it, every
 run in this document has 0 state and 0 centre differences.

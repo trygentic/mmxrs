@@ -7,7 +7,6 @@
 use crate::character::Character;
 use crate::ram::{self, wram_index as ix};
 use crate::Game;
-use jgenesis_common::frontend::EmulatorTrait;
 
 #[derive(Debug, Clone)]
 pub struct BoneFrame {
@@ -192,7 +191,7 @@ fn clip_for_character(obj: &[u8], _character: Character) -> &'static str {
 
 /// X1 pose IDs shared with the X3 pose table (zero_data.rs). The high bit is
 /// a ROM animation flag, not part of the pose number.
-fn shooting_frame(obj: &[u8]) -> bool {
+pub(crate) fn shooting_frame(obj: &[u8]) -> bool {
     let frame = obj[0x17] & 0x7F;
     match obj[0x02] {
         0x00 | 0x02 => (49..=50).contains(&frame),

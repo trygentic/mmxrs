@@ -3,7 +3,7 @@
 //! PPU the stage's real tiles for the margins. Display only.
 
 use crate::{ram, Game};
-use snes_core::api::MARGIN_MAP_CELLS;
+use mmx_snes9x::api::MARGIN_MAP_CELLS;
 
 /// A widescreen setting: margin per side in whole 8-px tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -1,0 +1,10 @@
+[package]
+name = "mmx-snes9x"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+description = "Instance-owned Snes9x FFI and MMX host hook adapter"
+[dependencies]
+bincode = "2"
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"

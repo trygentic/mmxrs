@@ -6,6 +6,10 @@
 //! doubling up on P1 and P2 (which left P3 and P4 with no input at all). When
 //! the keyboard starts driving a slot a pad already holds, that pad moves to
 //! the next open slot so nobody shares a character.
+//!
+//! `--pad-devices` pins a slot to a named controller: the slot is reserved,
+//! only a pad whose name matches takes it (`assign`), and no other pad can
+//! claim it, so two plugged-in controllers never swap players by press order.
 
 /// Start and Select alone don't count as the keyboard playing a slot: someone
 /// on a pad may still press Enter to start the game.
@@ -17,23 +21,38 @@ pub struct PadSlots<Id> {
     pub pads: [Option<Id>; 4],
     /// Keyboard halves that have played (P1/P2 tables, then P3/P4).
     kb_used: [bool; 4],
+    /// Slots pinned to a named device (`--pad-devices`); never claimed by press.
+    reserved: [bool; 4],
     players: usize,
     coop: bool,
 }
 
 impl<Id: Copy + Eq> PadSlots<Id> {
     pub fn new(players: usize, coop: bool) -> Self {
-        Self { pads: [None; 4], kb_used: [false; 4], players: players.clamp(1, 4), coop }
+        Self { pads: [None; 4], kb_used: [false; 4], reserved: [false; 4], players: players.clamp(1, 4), coop }
+    }
+
+    pub fn reserve(&mut self, slot: usize) {
+        self.reserved[slot] = true;
+    }
+
+    /// The device pinned to `slot` showed up: it drives that slot from now on.
+    pub fn assign(&mut self, slot: usize, id: Id) {
+        self.forget(id);
+        self.pads[slot] = Some(id);
     }
 
     fn open(&self, slot: usize) -> bool {
-        self.pads[slot].is_none() && !self.kb_used[slot]
+        self.pads[slot].is_none() && !self.kb_used[slot] && !self.reserved[slot]
     }
 
     /// A pad was pressed. Single player keeps the last-pressed pad on P1.
     /// Returns the slot it was newly given, if any.
     pub fn claim(&mut self, id: Id) -> Option<usize> {
         if !self.coop {
+            if self.reserved[0] {
+                return None;
+            }
             let fresh = self.pads[0] != Some(id);
             self.pads[0] = Some(id);
             return fresh.then_some(0);
@@ -45,7 +64,7 @@ impl<Id: Copy + Eq> PadSlots<Id> {
         // a keyboard slot rather than leave the pad dead.
         let slot = (0..self.players)
             .find(|&s| self.open(s))
-            .or_else(|| (0..self.players).find(|&s| self.pads[s].is_none()))?;
+            .or_else(|| (0..self.players).find(|&s| self.pads[s].is_none() && !self.reserved[s]))?;
         self.pads[slot] = Some(id);
         Some(slot)
     }
@@ -65,6 +84,9 @@ impl<Id: Copy + Eq> PadSlots<Id> {
             return None;
         }
         self.kb_used[slot] = true;
+        if self.reserved[slot] {
+            return None;
+        }
         let id = self.pads[slot]?;
         let to = (0..self.players).find(|&s| self.open(s))?;
         self.pads[slot] = None;
@@ -138,6 +160,30 @@ mod tests {
         s.claim('b');
         s.forget('a');
         assert_eq!(s.claim('c'), Some(0));
+    }
+
+    #[test]
+    fn pinned_slots_only_take_their_device() {
+        let mut s = PadSlots::new(2, true);
+        s.reserve(0);
+        assert_eq!(s.claim('x'), Some(1), "a stray pad skips the pinned P1");
+        assert_eq!(s.claim('y'), None, "and nothing else can take P1");
+        s.assign(0, 'p');
+        assert_eq!(s.pads[..2], [Some('p'), Some('x')]);
+        assert_eq!(s.claim('p'), None, "the pinned pad stays put");
+        assert_eq!(s.keyboard(0, BTN_B), None, "the keyboard cannot push it out");
+        assert_eq!(s.pads[..2], [Some('p'), Some('x')]);
+        // Reconnect: the device moves back to its slot even if it claimed another.
+        s.forget('p');
+        s.assign(0, 'p');
+        assert_eq!(s.pads[0], Some('p'));
+        // Single player pinned to one device ignores every other pad.
+        let mut one = PadSlots::new(1, false);
+        one.reserve(0);
+        assert_eq!(one.claim('x'), None);
+        one.assign(0, 'p');
+        assert_eq!(one.claim('x'), None);
+        assert_eq!(one.pads[0], Some('p'));
     }
 
     #[test]

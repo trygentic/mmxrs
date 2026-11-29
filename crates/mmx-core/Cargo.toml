@@ -3,21 +3,15 @@ name = "mmx-core"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Mega Man X game core: jgenesis SNES emulator wrapper, routine traps, RAM map, co-op"
+description = "Mega Man X game core: Snes9x emulator wrapper, routine traps, RAM map, co-op"
 
 [dependencies]
-snes-core = { git = "https://github.com/trygentic/jgenesis.git", rev = "5392fcaa" }
-wdc65816-emu = { git = "https://github.com/trygentic/jgenesis.git", rev = "5392fcaa" }
-jgenesis-common = { git = "https://github.com/trygentic/jgenesis.git", rev = "5392fcaa" }
-snes-config = { git = "https://github.com/trygentic/jgenesis.git", rev = "5392fcaa" }
 bincode = "2"
 # RollbackGame trait for netgame.rs; mmx-net has no dependencies by default.
 mmx-net = { path = "../mmx-net" }
-crc = "3" # already pulled in by snes-core
+crc = "3"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1" # sprite packs (docs/sprite-packs.md)
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-# rand (via jgenesis-common / snes-core) needs a wasm entropy backend to link.
-getrandom = { version = "0.4", features = ["wasm_js"] }
+mmx-snes9x = { path = "../mmx-snes9x" }

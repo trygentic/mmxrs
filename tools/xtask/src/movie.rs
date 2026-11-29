@@ -247,9 +247,6 @@ pub fn movie(args: &[String]) -> i32 {
         let n = |v: &str| v.parse::<usize>().unwrap_or_else(|_| die("--cpu-trace A-B PATH"));
         (n(a), n(b), std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}")))))
     });
-    let mut spc_trace = flag(args, "--spc-trace").map(|p| {
-        std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}"))))
-    });
     // `--dump-wram F|A-B/S,..`: WRAM after those frames to `OUT/wram-F.bin`.
     let dump_wram: Vec<usize> = flag(args, "--dump-wram").map(|s| s.split(',').flat_map(dump_frames).collect()).unwrap_or_default();
     if save_every > 0 {
@@ -308,17 +305,8 @@ pub fn movie(args: &[String]) -> i32 {
             // `frame PC scanline H` (H in master clocks), like tools/oracle-mesen.
             Some((a, b, out)) if (*a..=*b).contains(&f) => {
                 use std::io::Write as _;
-                if spc_trace.is_some() && f == *a {
-                    Game::spc_trace(true);
-                }
                 for (pc, line, h) in g.trace_frame_pos(pads) {
                     writeln!(out, "{f} {pc:06x} {line} {h}").unwrap_or_else(|e| die(&format!("--cpu-trace: {e}")));
-                }
-                // `--spc-trace PATH` (with --cpu-trace): SPC700 instruction starts, `frame PC cycle`.
-                if let Some(st) = spc_trace.as_mut() {
-                    for (pc, cyc) in Game::spc_trace_take() {
-                        writeln!(st, "{f} {pc:04x} {cyc}").unwrap_or_else(|e| die(&format!("--spc-trace: {e}")));
-                    }
                 }
             }
             _ => g.step(pads),

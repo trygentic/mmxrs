@@ -34,8 +34,8 @@ pub const PAGE_TILES: u16 = 32;
 pub const PAGE_WORDS: usize = 512;
 /// The whole shadow page: 48 tiles (three rows, X3 Zero frames); the PPU
 /// indexes it with `(tile & 0x3F) % 48`, so a window must be 64-tile aligned.
-pub const SHADOW_TILES: u16 = snes_core::api::P2_PAGE_TILES;
-pub const SHADOW_WORDS: usize = snes_core::api::P2_PAGE_WORDS;
+pub const SHADOW_TILES: u16 = mmx_snes9x::api::P2_PAGE_TILES;
+pub const SHADOW_WORDS: usize = mmx_snes9x::api::P2_PAGE_WORDS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueEntry {

@@ -6,8 +6,15 @@ use crate::{character::Character, zero_data::{Frame, Sprite, NO_TILE, SET_TABLE}
 
 const PAGE_TILES: usize = 48;
 
+mod x3;
+pub use x3::extract_x3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BossSource { X1, X3 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BossSet {
+    pub source: BossSource,
     /// SNES 4bpp planar tiles (32 bytes apiece).
     pub tiles: Vec<u8>,
     /// BGR555 sprite palette from the selected ROM.
@@ -309,7 +316,7 @@ fn wolf_sigma(rom: &[u8], table: u32) -> Result<BossSet, String> {
             });
         }
     }
-    Ok(BossSet { tiles, palette: colors, frames: vec![Frame { name: "wolf sigma", sprites, tiles_used: used }], idle_frame: 0, run_frames: vec![0], jump_frame: None, fall_frame: None, y_offset: 0, coverage: Vec::new() }.ranked())
+    Ok(BossSet { source: BossSource::X1, tiles, palette: colors, frames: vec![Frame { name: "wolf sigma", sprites, tiles_used: used }], idle_frame: 0, run_frames: vec![0], jump_frame: None, fall_frame: None, y_offset: 0, coverage: Vec::new() }.ranked())
 }
 
 /// Extract a boss's source graphics, palette and layouts from a headerless X1
@@ -330,8 +337,9 @@ pub fn extract_x1(rom: &[u8], character: Character) -> Result<BossSet, String> {
         Character::SparkMandrill => (0x91u8, 0x8a, 0xe9, 0),
         Character::BoomerKuwanger => (0x75u8, 0x69, 0x9e, 0),
         Character::ChillPenguin => (0x67u8, 0x61, 0x94, 0),
-        // On-foot Vile: palette $51 gives his canonical purple armour.
-        Character::Vile => (0x50u8, 0x4e, 0x51, 0),
+        // Final-fortress on-foot Vile. $50/$4E is a different enemy;
+        // recolouring it cannot produce Vile's helmet, body or cannon.
+        Character::Vile => (0xa8u8, 0x9b, 0x7a, 0),
         // Frames 0-3 are the entrance (coat removed piece by piece); frame 4
         // is his first fully equipped battle stance.
         Character::Sigma => (0xa1u8, 0x99, 0xee, 4),
@@ -361,19 +369,34 @@ pub fn extract_x1(rom: &[u8], character: Character) -> Result<BossSet, String> {
         // keeps the blade forward and strides the legs; the raised-sword
         // poses (15, 16) made the cycle swing wildly, so they stay out.
         Character::Sigma => vec![12, 13, 14, 13],
-        Character::Vile => vec![0, 2, 3, 2],
+        // X1 has no upright walk cycle for Vile. Keep his standing pose
+        // until a faithful ROM-only animation is available.
+        Character::Vile => vec![idle_frame],
         _ => vec![idle_frame],
     };
     // Sigma's leap (17: rising, legs tucked; 18: coming down).
     let (jump_frame, fall_frame) = match character {
         Character::Sigma => (Some(17), Some(18)),
+        Character::Vile => (Some(5), Some(6)),
         _ => (None, None),
     };
     let bottom = frames[idle_frame].sprites.iter()
         .map(|s| i16::from(s.y) + if s.big { 16 } else { 8 })
         .max().unwrap_or(16);
+    if character == Character::Vile {
+        // Transplant Vile's native poses onto X's grounded collider without
+        // sinking the longer strides below the floor. Air poses retain
+        // their original offsets.
+        for f in [1,8] {
+            let pose_bottom=frames[f].sprites.iter()
+                .map(|s|i16::from(s.y)+if s.big{16}else{8}).max().unwrap_or(bottom);
+            for sprite in &mut frames[f].sprites {
+                sprite.y=(i16::from(sprite.y)+bottom-pose_bottom) as i8;
+            }
+        }
+    }
     let y_offset = 16 - bottom;
-    Ok(BossSet { tiles, palette, frames, idle_frame, run_frames, jump_frame, fall_frame, y_offset, coverage: Vec::new() }.ranked())
+    Ok(BossSet { source: BossSource::X1, tiles, palette, frames, idle_frame, run_frames, jump_frame, fall_frame, y_offset, coverage: Vec::new() }.ranked())
 }
 
 /// Playable art from X1 Zero's Highway and Sigma-stage cutscenes. The X1 ROM
@@ -401,6 +424,7 @@ pub fn extract_x1_zero(rom: &[u8]) -> Result<BossSet, String> {
         .max().unwrap_or(16);
     let y_offset = 16 - bottom;
     Ok(BossSet {
+        source: BossSource::X1,
         tiles: zero.tiles,
         palette: zero.palette,
         frames,
@@ -450,7 +474,22 @@ mod tests {
                 })));
                 assert!(set.page(set.idle_frame).iter().any(|&b| b != 0));
                 if character == Character::Vile {
-                    assert_eq!(set.palette, palette(&rom, 0x51).unwrap());
+                    assert_eq!(set.palette, palette(&rom, 0x7a).unwrap());
+                    assert_eq!(set.frames.len(), 32);
+                    assert_eq!(set.tiles.len(), 4992);
+                    assert_eq!(set.tiles, decompress(&rom, graphics_table(&rom).unwrap(), 0x9b).unwrap());
+                    assert_eq!(set.frames[0].sprites.len(), 10);
+                    assert_eq!(set.run_frames, [0]);
+                    assert_eq!((set.jump_frame,set.fall_frame),(Some(5),Some(6)));
+                    // Four-player rendering must retain every body piece.
+                    for f in set.run_frames.iter().copied().chain([0,1,5,6,8]) {
+                        assert!(set.frames[f].sprites.len()<=20);
+                    }
+                    for f in set.run_frames.iter().copied().chain([0,1,8]) {
+                        let bottom=set.frames[f].sprites.iter().map(|s|i16::from(s.y)+if s.big{16}else{8}).max().unwrap();
+                        assert_eq!(bottom+set.y_offset,16,"Vile pose {f} sank below the floor");
+                    }
+
                 }
                 if character == Character::Zero {
                     assert_eq!(set.frames.len(), 35);
@@ -519,6 +558,7 @@ mod tests {
         let mut used = vec![NO_TILE; PAGE_TILES];
         used[..3].copy_from_slice(&[0, 1, 2]);
         BossSet {
+            source: BossSource::X1,
             tiles, palette: [0; 16],
             frames: vec![Frame { name: "test", sprites, tiles_used: used }],
             idle_frame: 0, run_frames: vec![0], jump_frame: None, fall_frame: None,

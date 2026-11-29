@@ -83,17 +83,11 @@ mmxrs --help
 
 Player 1 uses the keyboard: arrow keys to move, Z jump, X shoot, C dash, V
 saber (with the X3 ROM). Player 2 on the keyboard: WASD, G jump, F shoot,
-H dash, T saber. Player 3: IJKL to move, N jump, M shoot, comma dash, B
-saber. Player 4: numpad 8/4/5/6 to move, numpad 1 jump, 2 shoot, 3 dash, 0
-saber. A gamepad joins the first player slot that has neither a gamepad nor
-the keyboard when you press a button on it.
+H dash, T saber. Players 3 and 4 need gamepads. A gamepad joins the first free
+slot when you press a button on it.
 
 Esc quits, F11 toggles fullscreen, F10 cycles widescreen, F5 and F7 save and
-load a state, and the number keys pick the save slot. F2 shows the frame rate
-and the percentage of full speed (also `--show-fps`).
-
-Sound plays on your default output device. If there is none, the game says so
-on screen and keeps running without sound.
+load a state, and the number keys pick the save slot.
 
 ## Online co-op
 
@@ -115,18 +109,23 @@ On Linux, install the ALSA and udev development packages first (on Debian and
 Ubuntu: `libasound2-dev libudev-dev pkg-config`). Tests that need the ROM look
 for it in `MMX_ROM` and skip when it is unset.
 
+The game runs on the bundled Snes9x core, so the build also needs Make,
+Python 3 and a C++17 compiler. On Windows, build from Git Bash or MSYS2 with
+MinGW-w64 `g++` and `make` on the `PATH`.
+
 ## Reporting problems
 
 Open an issue on this repository. Say which build you used, which ROM dump
-(the launcher shows its SHA-256), what you did and what happened. If the game
-fails to start, the launcher shows the reason; please paste it. For slowdown,
-press F2 and include the numbers it shows.
+(the launcher shows its SHA-256), what you did and what happened.
 
 ## License
 
-mmxrs is licensed under the GPL-3.0 (see [LICENSE](LICENSE)), because it
-includes the [jgenesis](https://github.com/jsgroth/jgenesis) emulator core.
-See [LEGAL.md](LEGAL.md) for what is and isn't in this repository.
+mmxrs's own code is licensed under the MIT license (see [LICENSE](LICENSE)).
+The builds include the Snes9x emulator core, which keeps its own license (see
+[vendor/snes9x/LICENSE](vendor/snes9x/LICENSE)): it allows free,
+non-commercial use and distribution only. Because of that, the game binaries
+may not be sold or used commercially. See [LEGAL.md](LEGAL.md) for what is and
+isn't in this repository.
 
 Mega Man is a trademark of Capcom. This project is not affiliated with or
 endorsed by Capcom.

@@ -6,8 +6,16 @@
 
 use std::cell::RefCell;
 
-pub use snes_core::prof::set_clock;
-use snes_core::prof::now;
+static CLOCK: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// Installs the host's nanosecond clock; profiling stays off without one.
+pub fn set_clock(f: fn() -> u64) {
+    let _ = CLOCK.set(f);
+}
+
+fn now() -> Option<u64> {
+    CLOCK.get().map(|f| f())
+}
 
 #[derive(Default)]
 struct Prof {
@@ -55,19 +63,9 @@ fn add(totals: &mut Vec<(&'static str, u64)>, name: &'static str, ns: u64) {
 }
 
 /// Exclusive ns per phase since the last call. [`EMULATOR`] is the step's
-/// own time (CPU/PPU/APU ticks, trap dispatch) minus `ppu margins`.
+/// own time (emulation and trap dispatch).
 pub fn take() -> Vec<(&'static str, u64)> {
-    let wide = snes_core::prof::take_wide_ns();
-    P.with_borrow_mut(|p| {
-        let mut v = std::mem::take(&mut p.totals);
-        if wide > 0 {
-            if let Some(e) = v.iter_mut().find(|(n, _)| *n == EMULATOR) {
-                e.1 = e.1.saturating_sub(wide);
-            }
-            add(&mut v, "ppu margins", wide);
-        }
-        v
-    })
+    P.with_borrow_mut(|p| std::mem::take(&mut p.totals))
 }
 
 pub const EMULATOR: &str = "emulator";

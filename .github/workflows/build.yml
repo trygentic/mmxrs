@@ -37,6 +37,13 @@ jobs:
       - name: Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev libwayland-dev
+      # The Snes9x core builds with sh, make and g++. Windows images ship
+      # Git Bash and MinGW-w64; fail early and clearly if either is missing.
+      - name: C++ toolchain
+        shell: bash
+        run: |
+          g++ --version | head -1
+          (command -v make || command -v mingw32-make)
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p mmx-native -p mmx-launcher
       - name: Package
@@ -61,6 +68,7 @@ jobs:
             cp "$bin/mmxrs" "$bin/mmxrs-launcher" "dist/$out/"
           fi
           cp README.md LICENSE LEGAL.md "dist/$out/"
+          cp vendor/snes9x/LICENSE "dist/$out/SNES9X-LICENSE.txt"
           (cd dist && 7z a -tzip "$out.zip" "$out" > /dev/null)
           echo "ZIP=dist/$out.zip" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4

@@ -19,6 +19,16 @@ tick it (it is part of the handshake id).
 
 Checks: `cargo test -p mmx-web`, `cargo check -p mmx-web --target wasm32-unknown-unknown`.
 
+The wasm build compiles the Snes9x core with emscripten (`em++`, `emar` and
+`em-config` on the `PATH`; `brew install emscripten`) and links it statically
+into `mmx_web.wasm`, together with emscripten's libc and libc++. The module
+has no emscripten JavaScript: `mmx-snes9x/src/wasm_libc.rs` supplies malloc
+on top of Rust's allocator plus stubs for the few runtime calls libc makes
+(no files, no environment, a fixed clock). Because the core is linked
+statically, a page can run one `Emu` at a time. Native and wasm runs from
+the same inputs end with identical WRAM, so browser and desktop peers stay
+in sync.
+
 ## Online co-op (feature `netplay`)
 
     wasm-pack build crates/mmx-web --target web --release --out-dir site/pkg -- --features netplay
@@ -75,3 +85,31 @@ suspended until a key press) it falls back to a wall-clock accumulator at
 returns the frame count; `mmx.save()` / `mmx.load(bytes?)`; `mmx.frame()` gives
 `{width, height, rgba}`; `mmx.wram()`, `mmx.info()`, `mmx.emu` (the raw `Emu`),
 `mmx.loadRomBytes(u8array)`. Pad bits follow `mmx_core::Pads`.
+
+## Performance
+
+Since 2026-11-17 the browser runs on Snes9x: a cold boot through the intro
+(1,800 frames, overclock off) takes 0.69 ms per frame in Node 22 on an
+M-series Mac, against 4-7 ms for the old jgenesis core below.
+
+The rest of this section measured the old jgenesis core.
+
+Measured 2026-10-13 in Chrome on an M-series Mac (`site/pkg/bench.html`-style
+harness: boot to the Highway, walk right, ms per emulated frame, best of 3):
+
+| wasm build | overclock off | 2x |
+|---|---|---|
+| release (what `cargo build --release` gave) | 4.55 | 7.62 |
+| `--profile dist` (fat LTO, 1 CGU) | 4.38 | 7.08 |
+| dist + wasm SIMD/bulk-memory | 4.25 | 7.07 |
+| dist + `wasm-opt -O3` | 4.08 | 6.66 |
+
+`scripts/web-build.sh` now builds dist and runs wasm-opt when it is installed
+(`brew install binaryen`); SIMD is left off (no gain). wasm runs ~45% slower
+than native (5.5 ms at 2x natively, docs/widescreen.md "Where the smoothness
+goes"), and 2x overclock costs 60-70% over off on both. The core's cost is
+the per-cycle tick of every subsystem (docs/widescreen.md); gating the parts
+that cannot do anything saved 1.6% of instructions. The web's "auto" overclock is 1.5x since 2026-10-13 (-18% against 2x, one
+emulated lag frame per 900 instead of none; native stays at 2x). Further
+levers: widescreen off (-10%), and restructuring the core's main loop (lazy
+PPU/APU sync; weeks).

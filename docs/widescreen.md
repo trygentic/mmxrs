@@ -113,7 +113,7 @@ the camera came from. A margin is only reliably valid for ~16 px; the rest
 is stale (last area's columns). Rows: 32 rows = 256 px for 224 visible, same
 story vertically. Hence the margin tiles come from the decoder, not VRAM.
 
-## PPU patch (`vendor/jgenesis/snes-core/src/ppu/wide.rs`, `// mmxrs patch`)
+## PPU patch (now `tools/snes9x-trial/patch_core.py`; first written for the former jgenesis core)
 
 - `Ppu::set_wide_margin(m)` (0 = off, max 192). After each line render
   (`render_current_line` -> `render_wide_margins`) the margins of that line
@@ -890,7 +890,7 @@ the fix is a faster CPU: `Game::set_overclock(Overclock::{Off, X1_5, X2})`
   puts it in the trap-set id (docs/netplay.md), so both peers always agree.
 - **Defaults.** `mmxrs --overclock off|1.5|2`; **default 2x** (nobody wants
   the slowdown; `off` is for purists and slow hosts). The launcher has no
-  control for it; web: "CPU overclock", auto = 2x. `xtask dump/bench/verify/netsim/bginfo/trace --overclock F`
+  control for it; web: "CPU overclock", auto = 1.5x (docs/web.md "Performance"). `xtask dump/bench/verify/netsim/bginfo/trace --overclock F`
   default to off whatever `--wide-gameplay` says (parity runs stay plain).
 
 Measured (`cargo xtask bench`, the user's set: Rev 1 + X3, `--zero --coop
@@ -932,3 +932,25 @@ Checked (PAL dump and its states unless noted):
   (32 kHz, 383946/383947), no clipping, music level per second within
   noise of the off run (identical while the gameplay matches); the SPC
   handshake and music are unaffected.
+
+### Where the smoothness goes (measured 2026-10-13, merged tree 1f53e12)
+
+Players report other emulators feel smoother. Three separate things, measured
+on an M-series Mac with the PAL dump unless noted:
+
+- **Host cost per frame, native** (`xtask bench`, hw-a, 900 frames, 1P 4:3):
+  3.56 ms mean with the overclock off, 5.54 ms at 2x (+56%); 16:9 adds
+  0.8 ms; the full set (Zero, co-op, 16:9, wide gameplay, X3) 6.2-6.8 ms
+  at any level. Emulated lag frames: 1P 13 -> 3, full set 64 -> 0 (2x
+  removes the game's own slowdown, which the other emulators keep).
+- **Host cost per frame, browser** (Chrome, wasm from the same tree, Highway,
+  walking, 1P): 4.78 ms off, 6.5 ms at 1.5x, 8.0 ms at 2x, 8.8 ms at 2x +
+  16:9. wasm is ~45% slower than native, and the browser's default is 2x.
+  A host 2x slower than this Mac is at the 16.7 ms budget with the
+  overclock on and at 10 ms with it off, so on ordinary laptops the 2x
+  default is the first suspect for the web; native has 3x headroom here.
+- **Frame pacing**: the step clock jittered by a device audio buffer
+  (12 ms), which on fast panels put presented game frames 9.5 to 25 ms
+  apart; a continuous audio-depth estimate brought that to 14.7 to 18.6 ms
+  with 4 hitches in 41 s. Measurements, the opt-in vsync lock and the
+  50 Hz panel case: docs/native.md "Frame pacing".

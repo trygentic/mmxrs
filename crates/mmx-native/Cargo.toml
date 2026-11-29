@@ -21,9 +21,11 @@ mmx-net = { path = "../mmx-net" }
 mmx-verify = { path = "../mmx-verify" }
 winit = { version = "0.30", features = ["rwh_06"] }
 pixels = "0.15"
+pollster = "0.3"
 cpal = "0.15"
 png = "0.18"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

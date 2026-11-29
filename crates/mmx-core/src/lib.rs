@@ -1,6 +1,6 @@
-//! mmx-core: the game. Wraps the vendored jgenesis SNES core, runs one frame
-//! per [`Game::step`], and fires Rust [`traps`] at routine entry addresses.
-//! Contract: see `docs/PLAN.md`. std-only, no fs, no clock; builds on wasm32.
+//! mmx-core: the game. Runs one frame per [`Game::step`] and fires Rust
+//! [`traps`] at routine entries on the Snes9x host image. The `mmx-snes9x`
+//! adapter owns library loading; simulation has no wall-clock dependency.
 #![forbid(unsafe_code)]
 
 pub mod capsule;
@@ -32,10 +32,12 @@ pub mod zero;
 pub mod zero_data;
 
 pub use game::{Game, IsolatedError, StateInfo};
+mod backend;
+pub use backend::BackendKind;
 pub use character::Character;
 pub use widescreen::Widescreen;
 /// CPU overclock (`Game::set_overclock`; docs/widescreen.md "Slowdown and overclock").
-pub use snes_core::api::CpuOverclock as Overclock;
+pub use mmx_snes9x::api::CpuOverclock as Overclock;
 pub use traps::{TrapFn, TrapLog, TrapReturn, TrapTable};
 
 /// SNES joypad state per player in auto-read layout:

@@ -7,7 +7,7 @@
 //! frames that are safe to step: in order, never skipping, never duplicating.
 //! The optional `matchbox` feature adds [`MatchboxTransport`] (WebRTC).
 //!
-//! Copied from z2rs (MIT) on 2026-09-30; relicensed GPL-3.0 with the rest of mmxrs.
+//! Copied from z2rs (MIT) on 2026-09-30.
 //!
 //! # Lockstep model
 //!

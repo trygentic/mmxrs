@@ -11,6 +11,10 @@ mod effects;
 #[cfg(target_os = "macos")]
 mod gc_pad;
 mod headless;
+mod full_bench;
+mod live_bots;
+mod live_observation;
+mod presentation;
 mod keys;
 mod movie;
 mod movie_route;
@@ -41,16 +45,18 @@ fn main() {
         eprintln!("{rom_path}: {e}");
         std::process::exit(1);
     });
-    // X3 Zero is an explicit opt-in; an inherited environment variable must
-    // not silently replace the X1 art selected in the launcher.
-    let mut x3 = args.x3_rom.clone().map(|p| {
-        let bytes = std::fs::read(&p).unwrap_or_else(|e| {
+    // X3 art is explicit: an inherited environment variable must not
+    // silently replace the ROM art selected in the launcher.
+    let x3_rom = args.x3_rom.as_ref().map(|p| {
+        let bytes = std::fs::read(p).unwrap_or_else(|e| {
             eprintln!("{p}: {e}");
             std::process::exit(1);
         });
-        let bytes = if bytes.len() % 0x8000 == 512 { bytes[512..].to_vec() } else { bytes };
-        mmx_core::zero_data::extract_x3(&bytes).unwrap_or_else(|e| {
-            eprintln!("{p}: {e}");
+        if bytes.len() % 0x8000 == 512 { bytes[512..].to_vec() } else { bytes }
+    });
+    let mut x3 = x3_rom.as_deref().map(|bytes| {
+        mmx_core::zero_data::extract_x3(bytes).unwrap_or_else(|e| {
+            eprintln!("X3: {e}");
             std::process::exit(1);
         })
     });
@@ -87,10 +93,16 @@ fn main() {
         {
             continue;
         }
-        let set = mmx_core::boss_data::extract_x1(art_rom, character).unwrap_or_else(|e| {
+        let result = match (x3_rom.as_deref(), character) {
+            (Some(rom), mmx_core::Character::Vile | mmx_core::Character::Sigma) =>
+                mmx_core::boss_data::extract_x3(rom, character),
+            _ => mmx_core::boss_data::extract_x1(art_rom, character),
+        };
+        let set = result.unwrap_or_else(|e| {
             eprintln!("{} sprites: {e}", character.label());
             std::process::exit(2);
         });
+        eprintln!("{} sprites: {:?} ROM ({} poses)", character.label(), set.source, set.frames.len());
         boss_sets.push((character, set));
     }
     let mut game = Game::from_rom_timing(rom, args.timing).unwrap_or_else(|e| {
@@ -100,6 +112,7 @@ fn main() {
     // Online sessions rebuild the game with co-op on at `Running`; the local
     // game played while connecting gets the same traps.
     // Not the PAL dump's layout: say where each co-op hook went (or didn't).
+    eprintln!("emulator: {}", game.backend_identity());
     if !game.hooks().all_as_pal() {
         for l in game.hook_report() {
             eprintln!("hooks: {l}");
@@ -132,10 +145,12 @@ fn main() {
     }
     if (args.showcase_characters || args.vs_mode || args.characters[..active_count].contains(&mmx_core::Character::Vile))
         && !game.has_bone_sheet(mmx_core::Character::Vile) {
-        let sprite = bone_sheets::vile_sprite_path(args.vile_sprite.as_deref(), std::path::Path::new(&rom_path));
-        // Optional art: without the crop Vile keeps his X1 ROM poses.
-        if let Err(e) = bone_sheets::install_static_vile(&mut game, &sprite) {
-            eprintln!("vile: no on-foot sprite at {} ({e}); using his ROM poses", sprite.display());
+        // ROM art is the default. External art is loaded only on explicit request.
+        if let Some(path) = args.vile_sprite.as_deref() {
+            let sprite = std::path::Path::new(path);
+            if let Err(e) = bone_sheets::install_static_vile(&mut game, sprite) {
+                eprintln!("vile: no on-foot sprite at {} ({e}); using his ROM poses", sprite.display());
+            }
         }
     }
     game.coop.enabled = args.coop_local || args.players > 1 || net.is_some();

@@ -3,7 +3,7 @@
 ## Oracle
 
 The oracle is the **same core with traps disabled** (`game.traps.set_enabled(false)`):
-pure jgenesis emulation of the ROM bytes. The DUT is the same core with the
+pure Snes9x emulation of the ROM bytes. The DUT is the same core with the
 trap table on, so every ported routine runs as Rust. Same ROM, same pads,
 same emulator: any difference is a porting bug, never emulator noise.
 

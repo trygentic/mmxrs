@@ -221,7 +221,7 @@ impl App {
         ui.heading("ROMs");
         let [rx, rx3] = &mut self.roms;
         let x_ok = rom_row(ui, "Mega Man X (USA)", &mut s.rom, rx, false);
-        let x3_ok = rom_row(ui, "Mega Man X3 (USA), optional: alternate Zero art + saber", &mut s.x3_rom, rx3, true);
+        let x3_ok = rom_row(ui, "Mega Man X3 (USA), optional: X3 Zero, Vile and Sigma art + Zero saber", &mut s.x3_rom, rx3, true);
         ui.separator();
 
         ui.heading("Options");

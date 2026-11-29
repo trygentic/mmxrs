@@ -306,6 +306,8 @@ mod tests {
     fn demo_survival_uses_ordinary_revive_without_healing_dead_or_scripted_players() {
         let Some(rom) = std::env::var_os("MMX_ROM").and_then(|p| std::fs::read(p).ok()) else { return; };
         let mut g = Game::from_rom(rom).unwrap();
+        // Define the fixture explicitly; power-on WRAM is backend-specific.
+        g.wram_mut().fill(0);
         g.coop.enabled = true;
         g.set_local_players(4);
         g.wram_mut()[ix(ram::MODE_D2)] = crate::coop_stages::MODE_IN_STAGE;

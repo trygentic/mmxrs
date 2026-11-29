@@ -12,25 +12,6 @@ struct Page {
     rgba: Vec<u8>,
 }
 
-pub const DEFAULT_VILE_SPRITE: &str = "roms/derived/bone_sheets/user_sources/vile_idle.png";
-
-pub fn vile_sprite_path(override_path: Option<&str>, rom_path: &Path) -> PathBuf {
-    if let Some(path) = override_path { return PathBuf::from(path); }
-    let relative = PathBuf::from(DEFAULT_VILE_SPRITE);
-    if relative.is_file() { return relative; }
-    if let Some(rom_dir) = rom_path.parent() {
-        let beside_rom = rom_dir.join("derived/bone_sheets/user_sources/vile_idle.png");
-        if beside_rom.is_file() { return beside_rom; }
-    }
-    if let Ok(binary) = std::env::current_exe() {
-        for parent in binary.ancestors().skip(1).take(4) {
-            let candidate = parent.join(DEFAULT_VILE_SPRITE);
-            if candidate.is_file() { return candidate; }
-        }
-    }
-    relative
-}
-
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
     value.get(key).ok_or_else(|| format!("missing {key}"))
 }

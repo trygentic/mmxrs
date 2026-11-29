@@ -383,7 +383,10 @@ mod tests {
             assert_eq!(game.regs().pbr_pc(),registers.pbr_pc());
             for state in std::iter::once(&game.coop).chain(game.extra_coop.iter()) {
                 assert!(state.p2_hidden);
-                assert_eq!((state.p2_fx,state.p2_items,state.p2_on_obj,state.p2_oam_count),(0,0,0,0));
+                assert_eq!((state.p2_fx,state.p2_items,state.p2_on_obj),(0,0,0));
+                // In-stage victory retains the old sprite range until the
+                // OAM build boundary hides it; menus release it immediately.
+                assert_eq!(state.p2_oam_count,if mode==crate::coop_stages::MODE_IN_STAGE {4}else{0});
                 assert_eq!(state.p2[crate::coop::OFF_HP],9);
                 assert_eq!(&state.p2[5..7],&7551u16.to_le_bytes());
             }

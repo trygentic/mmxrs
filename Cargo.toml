@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/mmx-core",
+    "crates/mmx-snes9x",
     "crates/mmx-verify",
     "tools/xtask",
     "crates/mmx-native",
@@ -12,7 +13,6 @@ members = [
     "crates/mmx-launcher",
 ]
 # Vendored matchbox_socket is a path dependency, not a workspace member.
-# jgenesis is now an immutable Git dependency from the Trygentic jgenesis fork.
 exclude = ["vendor"]
 
 # matchbox_socket 0.14.0 (MIT OR Apache-2.0) with three small patches, each
@@ -30,7 +30,7 @@ matchbox_socket = { path = "vendor/matchbox_socket" }
 
 [workspace.package]
 edition = "2021"
-license = "GPL-3.0-only"
+license = "MIT"
 rust-version = "1.96"
 
 [profile.release]
@@ -49,3 +49,4 @@ debug = 0
 [profile.dev.package."*"]
 # The vendored emulator core is unusable unoptimised; z2rs learnt this the hard way.
 opt-level = 2
+

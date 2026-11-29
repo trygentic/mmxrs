@@ -8,17 +8,17 @@ pub const USAGE: &str = "\
 usage: mmxrs [--rom PATH] [--x3-rom PATH] [--sprite-pack PATH] [--zero] [--scale N] [--fullscreen] [--show-fps] [--coop-local|--players 1..4] [--vs] [--vs-bots] [--vs-stage ID] [--pads]
              [--p1-character ID] [--p2-character ID] [--p3-character ID] [--p4-character ID]
              [--dynamic-lighting] [--charge-effects] [--bone-sheets DIR] [--vile-sprite PNG]
-             [--pad-map 'South=B,East=A,...'] [--timing ntsc|pal]
+             [--pad-map 'South=B,East=A,...'] [--pad-devices 'P1=NAME,P2=NAME,...'] [--timing ntsc|pal]
              [--demo-bots] [--showcase-characters] [--demo-survival]
              [--movie PATH.bk2|PATH.lsmv|PATH.smv] [--movie-coop-delay N] [--movie-smart]
-             [--widescreen off|16:10|16:9|21:9|auto|N] [--wide-gameplay] [--overclock off|1.5|2]
+             [--widescreen off|16:10|16:9|21:9|auto|N] [--wide-gameplay] [--overclock off|1.5|2] [--pacing audio|vsync]
        mmxrs (--coop-host ROOM | --coop-join ROOM) [--signal ws://HOST:PORT]
              [--ice 'stun:.. turn:.. username=U credential=C' | none]
              [--mode rollback|lockstep] [--delay N] [--prediction N] [--net-record LOG]
        mmxrs --headless --frames N [--rom PATH] [--dump-at F=out.png,...]
              [--hold P1MASK] [--p2-hold MASK] [--coop-local]
 ROM defaults to $MMX_ROM. Zero uses X1 ROM art by default; explicit --x3-rom
-(Mega Man X3 USA) selects X3 Zero art and saber hooks; --sprite-pack replaces Zero's
+(Mega Man X3 USA) selects X3 Zero, Vile and Sigma art plus Zero saber hooks; --sprite-pack replaces Zero's
 body art with a JSON pack (docs/sprite-packs.md). Masks are
 SNES pad words (hex 0x.. or decimal).
 --widescreen draws extra scenery left and right (N = 8-px tiles per side, 0-24; auto follows
@@ -33,8 +33,14 @@ the original slowdown. --show-fps (or F2 in game) draws frames per second and % 
 West, North, LeftTrigger, RightTrigger, LeftTrigger2, RightTrigger2, Start, Select, DPadUp/Down/Left/Right,
 LeftThumb, RightThumb) and SNES buttons (A, B, X, Y, L, R, Start, Select, Up, Down, Left, Right, or none);
 unlisted pad buttons keep the default positional layout.
+--pad-devices pins players to controllers: comma-separated P1..P4=NAME where NAME is a case-insensitive
+part of the controller's name as --pads prints it; a pinned player takes input only from that controller
+and other controllers never claim that player (unpinned players still join on first press).
 --demo-bots enables four local players, drives a repeatable Highway run, and restores critically low health for recording.
 --movie replays recorded inputs from power-on (overclock off by default).
+--pacing audio (default) steps the game on the audio device's clock; vsync shows one game frame per
+display refresh when the refresh rate matches the game's and bends the audio rate to stay in sync
+(fixed-rate panels only: it backs off on variable-refresh ones).
 --movie-coop-delay N enables four players copying P1 at 0/N/2N/3N frame delays during gameplay.
 --movie-smart follows the Highway route with default P2/P3/P4 offsets of 20/40/60 source frames; --movie-coop-delay overrides the base.
 It resynchronizes after hits (--movie-route is an alias); safety maneuvers can temporarily bring players together.
@@ -42,8 +48,7 @@ It resynchronizes after hits (--movie-route is an alias); safety maneuvers can t
 --vs-bots starts the selected local VS arena and roster directly, drives native fighter inputs,
 and restarts each round after a 90-frame winner display. Also supports --headless --frames N.
 --bone-sheets loads private Blender or bone animation sprites; high-resolution packs preserve game size.
-Vile uses the private on-foot PNG at roms/derived/bone_sheets/user_sources/vile_idle.png
-when no animated Vile sheet is loaded (ROM poses without it); --vile-sprite overrides its location.
+Vile uses sprites extracted from your ROM; --vile-sprite PNG explicitly loads a local art override.
 Online: both players pass the same --mode (default rollback). --delay is the input delay
 in frames, host's wins: rollback 0-3 (default 2), lockstep 0-8 (default 3). On a
 same-region link --mode lockstep --delay 3 plays smoothest; across continents use
@@ -51,10 +56,33 @@ same-region link --mode lockstep --delay 3 plays smoothest; across continents us
 trip in frames, default 8; see docs/netplay.md). --net-record LOG writes a session log
 (confirmed inputs, checksums, stalls, rollbacks) for `cargo xtask netreplay LOG`.";
 
+/// `--pad-devices 'P1=DualSense,P3=Pro Controller'` → lowercase name fragment per slot.
+pub fn parse_pad_devices(spec: &str) -> Result<[Option<String>; 4], String> {
+    let mut out: [Option<String>; 4] = Default::default();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (slot, name) = item
+            .split_once('=')
+            .ok_or_else(|| format!("bad --pad-devices item {item:?}: want P1=NAME"))?;
+        let n = slot
+            .trim()
+            .to_ascii_uppercase()
+            .strip_prefix('P')
+            .and_then(|d| d.parse::<usize>().ok())
+            .filter(|n| (1..=4).contains(n))
+            .ok_or_else(|| format!("bad --pad-devices player {slot:?}: P1..P4"))?;
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(format!("bad --pad-devices item {item:?}: empty controller name"));
+        }
+        out[n - 1] = Some(name);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub rom: Option<String>,
-    /// Mega Man X3 image for P2's Zero art (docs/zero.md "Playing as Zero").
+    /// Mega Man X3 image for Zero, Vile and Sigma art (docs/zero.md "Playing as Zero").
     pub x3_rom: Option<String>,
     /// `--sprite-pack`: custom Zero body art (docs/sprite-packs.md).
     pub sprite_pack: Option<String>,
@@ -77,6 +105,8 @@ pub struct Args {
     pub charge_effects: bool,
     /// `--show-fps` / F2: fps and % of full speed drawn over the picture.
     pub show_fps: bool,
+    /// `--pacing vsync`: the vsync lock (docs/native.md "Frame pacing").
+    pub pacing_vsync: bool,
     /// Private Bone Animation Editor sheet pack root (optional).
     pub bone_sheets: Option<String>,
     /// Override for the private, transparent on-foot Vile idle crop.
@@ -91,6 +121,8 @@ pub struct Args {
     pub pads: bool,
     /// `--pad-map`: gamepad button rebinding spec (see `keys::PadMap::parse`).
     pub pad_map: Option<String>,
+    /// `--pad-devices`: per-player controller name fragments (`parse_pad_devices`).
+    pub pad_devices: Option<String>,
     pub headless: bool,
     pub frames: u64,
     /// (frame number after stepping, png path)
@@ -191,6 +223,7 @@ impl Default for Args {
             dynamic_lighting: false,
             charge_effects: false,
             show_fps: false,
+            pacing_vsync: false,
             bone_sheets: None,
             vile_sprite: None,
             demo_bots: false,
@@ -198,6 +231,7 @@ impl Default for Args {
             showcase_characters: false,
             pads: false,
             pad_map: None,
+            pad_devices: None,
             headless: false,
             frames: 0,
             dump_at: Vec::new(),
@@ -272,6 +306,7 @@ pub fn parse<I: IntoIterator<Item = String>>(
             "--dynamic-lighting" => a.dynamic_lighting = true,
             "--charge-effects" => a.charge_effects = true,
             "--show-fps" => a.show_fps = true,
+            "--pacing" => a.pacing_vsync = match val("--pacing")?.as_str() { "vsync" => true, "audio" => false, v => return Err(format!("bad --pacing {v:?}: audio or vsync")) },
             "--bone-sheets" => a.bone_sheets = Some(val("--bone-sheets")?),
             "--vile-sprite" => a.vile_sprite = Some(val("--vile-sprite")?),
             "--demo-bots" => a.demo_bots = true,
@@ -279,6 +314,11 @@ pub fn parse<I: IntoIterator<Item = String>>(
             "--showcase-characters" => a.showcase_characters = true,
             "--pads" => a.pads = true,
             "--pad-map" => a.pad_map = Some(val("--pad-map")?),
+            "--pad-devices" => {
+                let v = val("--pad-devices")?;
+                parse_pad_devices(&v)?;
+                a.pad_devices = Some(v);
+            }
             "--headless" => a.headless = true,
             "--frames" => {
                 let v = val("--frames")?;
@@ -542,6 +582,18 @@ mod tests {
         assert_eq!(p("--overclock off").unwrap().overclock(), Overclock::Off);
         assert_eq!(p("--overclock 1.5").unwrap().overclock(), Overclock::X1_5);
         assert!(p("--overclock 3").is_err());
+    }
+
+    #[test]
+    fn pad_devices() {
+        let a = p("--pad-devices P1=DualSense,p3=8BitDo").unwrap();
+        let d = parse_pad_devices(a.pad_devices.as_deref().unwrap()).unwrap();
+        assert_eq!(d, [Some("dualsense".into()), None, Some("8bitdo".into()), None]);
+        let d = parse_pad_devices(" P2 = Pro Controller ,").unwrap();
+        assert_eq!(d[1].as_deref(), Some("pro controller"));
+        assert!(p("--pad-devices P5=x").is_err());
+        assert!(p("--pad-devices DualSense").is_err());
+        assert!(p("--pad-devices P1=").is_err());
     }
 
     #[test]

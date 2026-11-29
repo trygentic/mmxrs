@@ -5,6 +5,7 @@ use crate::cli::Args;
 use crate::demo_bots::DemoBots;
 use mmx_core::{Game, Pads};
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 /// 0x00RRGGBB -> packed RGB8.
 pub fn frame_rgb(px: &[u32]) -> Vec<u8> {
@@ -29,6 +30,8 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Returns the WRAM sha256 hex after `args.frames` frames.
 pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
+    let mut full = crate::full_bench::FullBench::from_env(args, game)?;
+    let mut live = crate::live_bots::LiveBots::from_env(args)?;
     let mut movie = if args.movie_route { None } else { crate::movie::Playback::load(args)? };
     let mut route = if args.movie_route { Some(crate::movie_route::RoutePlayback::load(args)?) } else { None };
     let mut bots = args.demo_bots.then(DemoBots::default);
@@ -51,11 +54,14 @@ pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
         ]
     };
     for f in 1..=args.frames {
+        let frame_start = Instant::now();
         if args.demo_survival { game.maintain_demo_survival(); }
         if let Some(bots) = bots.as_ref() {
             bots.maintain_party(game);
         }
-        let inputs = if let Some(bots) = vs_bots.as_mut() {
+        let inputs = if let Some(bots) = live.as_mut() {
+            bots.pads(game)?
+        } else if let Some(bots) = vs_bots.as_mut() {
             bots.pads(game)
         } else if let Some(route) = route.as_mut() {
             route.next(game)
@@ -65,6 +71,10 @@ pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
             Some(bots) => bots.pads(game),
             None => [args.hold, args.p2_hold, args.p3_hold, args.p4_hold],
         }};
+        if live.as_ref().is_some_and(|bots| bots.completed()) {
+            eprintln!("live campaign complete at frame {}: Shotgun Ice owned and returned to stage select", game.frame_count());
+            break;
+        }
         if args.showcase_characters {
             if let Some((group, characters)) = bots.as_ref().and_then(DemoBots::showcase_selection) {
                 for (slot, character) in characters.into_iter().enumerate() {
@@ -74,6 +84,8 @@ pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
                     characters.map(|character| character.label()).join(", "));
             }
         }
+        let bot_ns = frame_start.elapsed().as_nanos() as u64;
+        let core_start = Instant::now();
         let pads = Pads { p1: inputs[0], p2: inputs[1] };
         game.set_extra_pads([inputs[2], inputs[3]]);
         let before = trace.then(|| state(game));
@@ -96,7 +108,9 @@ pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
                 eprintln!("bot trace frame {f}: [x,y,hp,action,vy,camera_y,mode,phase] {before:?} -> {after:?}; pad {:04x}", inputs[0]);
             }
         }
-        let _ = game.take_audio(); // drain so it doesn't pile up
+        let audio = game.take_audio();
+        let core_ns = core_start.elapsed().as_nanos() as u64;
+        if let Some(full) = full.as_mut() { full.frame(f, game, args, frame_start, bot_ns, core_ns, &audio)?; }
         for (_, path) in args.dump_at.iter().filter(|(at, _)| *at == f) {
             let (px, w, h) = game.frame();
             {
@@ -116,6 +130,7 @@ pub fn run(game: &mut Game, args: &Args) -> Result<String, String> {
             eprintln!("frame {f}: wrote {path} ({w}x{h})");
         }
     }
+    if let Some(full) = full { full.finish(game)?; }
     Ok(hex(&Sha256::digest(game.wram())))
 }
 

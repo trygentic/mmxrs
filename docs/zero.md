@@ -121,7 +121,7 @@ So a fixed window works on the Highway's walking part only.
 ## Route A' (implemented): P2's tiles in a shadow page
 
 Code: `crates/mmx-core/src/p2tiles.rs`, PPU patch in
-`vendor/jgenesis/snes-core/src/ppu.rs` (`P2Tiles`) and `ppu/sprites.rs`.
+`tools/snes9x-trial/patch_core.py` (first written for the former jgenesis core).
 
 - **PPU.** `Ppu::p2_tiles: P2TilesSlot(P2Tiles)`. `P2Tiles` holds `page`
   (`[u16; 768]`, 48 4bpp tiles laid out as three name-table rows of 16; X's

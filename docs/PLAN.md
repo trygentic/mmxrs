@@ -1,5 +1,8 @@
 # mmxrs plan: Mega Man X (SNES) reconstruction in Rust, with co-op and Zero
 
+> Historical plan. mmxrs dropped the jgenesis core for Snes9x on 2026-11-17
+> and is now MIT licensed.
+
 Written 2026-09-30 from the z2rs commit history, the jgenesis source and the
 MarkAlarm MMX1 disassembly. This is the contract the implementation crates
 build against. Keep it short; details live next to the code.

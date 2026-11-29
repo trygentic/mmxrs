@@ -16,7 +16,7 @@
 
 use crate::ram::{self, wram_index as ix};
 use crate::Game;
-use snes_core::api::MarginSprite;
+use mmx_snes9x::api::MarginSprite;
 
 /// `(first, count, stride, unqueued)`: enemies / shots / items / more
 /// objects (`$0E68..$1928`, 43 x `$40`), effects (`$1928..$1D08`, 31 x
@@ -130,7 +130,24 @@ pub(crate) fn observe(game: &mut Game) {
     }
     game.margin.seen = seen;
     game.margin.queued_at = queued_at;
-    p2(game, emitter, m, &saved_wram, &mut out);
+    // Every local shadow actor needs a margin pass, not just P2. Leave
+    // enough overlay space for them even on an enemy-heavy Highway frame.
+    let mut players = Vec::new();
+    set_camera(game, &saved_wram, 0);
+    p2(game, emitter, m, &saved_wram, &mut players);
+    // The pinned compatibility PPU only supports margin pages 0..3 and
+    // one extra palette. Do not alias P3/P4 onto P2's art there.
+    if game.backend()==crate::BackendKind::Snes9x {
+        for index in 0..game.local_players.saturating_sub(2).min(2) {
+            crate::coop::with_extra_player(game,index,|game| {
+                set_camera(game,&saved_wram,0);
+                p2(game,emitter,m,&saved_wram,&mut players);
+            });
+        }
+    }
+    out.truncate(MAX_SPRITES.saturating_sub(players.len()));
+    srcs.truncate(out.len());
+    out.extend(players);
     out.truncate(MAX_SPRITES);
     if game.margin.check.is_none() && check_env() {
         game.margin.enable_check();
@@ -315,8 +332,8 @@ fn word(w: &[u8], a: u32) -> u16 {
     u16::from_le_bytes([w[ix(a)], w[ix(a) + 1]])
 }
 
-/// P2 off the window (co-op, not hidden): X's emitter on P2's block, or
-/// the X3 Zero emitter. `queued`: P2's slice drew its window pieces already.
+/// The current shadow actor off the native window: its boss art, X3 Zero
+/// art, or X's native emitter. Its normal slice drew the window pieces.
 fn p2(game: &mut Game, emitter: u32, m: i16, saved: &[u8], out: &mut Vec<MarginSprite>) {
     if !game.coop.enabled || game.coop.p2_hidden {
         return;
@@ -328,6 +345,17 @@ fn p2(game: &mut Game, emitter: u32, m: i16, saved: &[u8], out: &mut Vec<MarginS
     }
     let pal = game.coop.zero_palette;
     let start = out.len();
+    if let Some(boss) = game.current_boss_set() {
+        let shift=if x<128 {-SHIFT}else{SHIFT};
+        set_camera(game,saved,shift);
+        let page=crate::p2tiles::body_page(game);
+        for (e,hi) in crate::zero::boss_margin_entries(game,&boss) {
+            if let Some(s)=margin_sprite(e,hi,shift,m,true) {
+                out.push(MarginSprite{page:Some(page),extra_palette:true,..s});
+            }
+        }
+        return;
+    }
     if let Some(z) = game.zero_set.clone().filter(|_| game.current_shadow_is_zero()) {
         let shift = if x < 128 { -SHIFT } else { SHIFT };
         set_camera(game, saved, shift);
@@ -344,7 +372,7 @@ fn p2(game: &mut Game, emitter: u32, m: i16, saved: &[u8], out: &mut Vec<MarginS
     for s in &mut out[start..] {
         s.extra_palette = true;
         if crate::p2tiles::in_window(u16::from(s.tile) | u16::from(s.attr & 1) << 8, base) {
-            s.page = Some(0);
+            s.page = Some(crate::p2tiles::body_page(game));
         }
     }
 }
@@ -434,6 +462,49 @@ fn margin_sprite(e: [u8; 4], hi: u8, shift: i16, m: i16, queued: bool) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_sigma_gets_widescreen_sprites_in_both_rom_art_sets() {
+        let rom_path=concat!(env!("CARGO_MANIFEST_DIR"),"/../../roms/Mega Man X (USA) (Rev 1).sfc");
+        let Ok(rom)=std::fs::read(rom_path) else {return};
+        for x3 in [false,true] {
+            let set=if x3 {
+                let Ok(art)=std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"),"/../../roms/Mega Man X3 (USA).sfc")) else {continue};
+                crate::boss_data::extract_x3(&art,crate::Character::Sigma).unwrap()
+            } else {crate::boss_data::extract_x1(&rom,crate::Character::Sigma).unwrap()};
+            let mut game=Game::from_rom(rom.clone()).unwrap();
+            game.coop.enabled=true;game.set_local_players(4);
+            game.set_boss_set(crate::Character::Sigma,set);
+            game.set_player_character(2,crate::Character::Sigma);
+            crate::coop::register_coop_traps(&mut game).unwrap();
+            game.set_widescreen(crate::Widescreen::W21_9);
+            for f in 0..2400 {
+                game.step(crate::Pads{p1:if f%90<4{crate::BTN_START}else{0},p2:0});
+                if !game.extra_coop[0].p2_hidden && game.extra_coop[0].p2[0x0e]!=0 {break;}
+            }
+            assert!(!game.extra_coop[0].p2_hidden,"party did not spawn");
+            game.wram_mut()[ix(ram::CAMERA_X)..][..2].copy_from_slice(&400u16.to_le_bytes());
+            let obj=&mut game.extra_coop[0].p2;
+            obj[0x0e]=0x80;obj[2]=0;obj[0x1a..0x1c].fill(0);
+            for screen_x in [-64i16,320,128] {
+                game.extra_coop[0].p2[5..7].copy_from_slice(&(400u16.wrapping_add(screen_x as u16)).to_le_bytes());
+                crate::coop::with_extra_player(&mut game,0,|game|{
+                    let set=game.current_boss_set().unwrap();
+                    crate::zero::emit_boss(game,&set,80,game.coop.zero_palette,4);
+                });
+                let before=game.save_state();
+                observe(&mut game);
+                assert_eq!(game.save_state(),before,"display pass changed simulation");
+                let sigma:Vec<_>=game.margin.last.iter().filter(|s|s.page==Some(4)).collect();
+                if screen_x==128 {assert!(sigma.is_empty(),"center sprites duplicated in margins");}
+                else {
+                    assert!(!sigma.is_empty(),"Sigma vanished in margin x={screen_x} with x3={x3}");
+                    assert!(sigma.iter().all(|s|s.extra_palette));
+                    assert!(sigma.iter().all(|s|if screen_x<0{s.x<0}else{s.x>256}));
+                }
+            }
+        }
+    }
 
     #[test]
     fn margin_sprite_kept_and_dropped() {

@@ -48,6 +48,16 @@ struct Enemy {
     contact: u8,
 }
 
+#[derive(Serialize)]
+struct Pickup {
+    slot: usize,
+    kind: u8,
+    sub: u8,
+    x: u16,
+    y: u16,
+    timer: u8,
+}
+
 /// Typed observation, schema `mmx-obs/0`. Raw units: pixels (u16 positions),
 /// signed 1/256-px-per-frame velocities as the game stores them, HP points.
 #[derive(Serialize)]
@@ -63,6 +73,12 @@ struct Obs {
     camera: [u16; 2],
     x: Player,
     enemies: Vec<Enemy>,
+    /// Pickups (`$1428`, 8 slots): dropped energy, 1-ups; `kind` is the slot's id byte, `sub` the byte after it (observed: distinguishes small/large).
+    pickups: Vec<Pickup>,
+    /// Effects-table objects (`$1928`, 31 slots) with id <= 8: dropped energy (id 2 = small life, observed consumed on contact at ground level) and the like; debris (0x09) and sparks (0x0f) are left out.
+    effects: Vec<Pickup>,
+    /// Active shots: X's and enemies' in `ITEMS_BASE` (X's buster caps at 3) plus X's charged shot in `SHOTS_BASE`. Measured: a Y press at any cadence spawns one; a release at charge 4 spawns the charged one.
+    shots: u8,
     terrain: Terrain,
     pad1_held: u16,
     checksum: String,
@@ -92,6 +108,8 @@ struct Terrain {
     pit_far_floor_top: Option<i32>,
     /// Pixels ahead to the first solid cell at body height.
     wall_ahead_px: Option<i32>,
+    /// Pixels behind (toward -x, from the trailing edge) to the first column with no floor down to the death line, within 64 px.
+    pit_behind_px: Option<i32>,
     scan_px: i32,
 }
 
@@ -155,6 +173,12 @@ fn terrain(game: &Game, px: i32, py: i32, _facing_right: bool, cam_y: i32) -> Te
         }
         d += 4;
     }
+    let mut pit_behind = None;
+    let mut b = 0;
+    while b <= 64 {
+        if floor_top_at(game, px - 8 - b, feet, death).is_none() { pit_behind = Some(b); break; }
+        b += 4;
+    }
     Terrain {
         on_ground: flags & 4 != 0,
         wall_left: flags & 2 != 0,
@@ -164,6 +188,7 @@ fn terrain(game: &Game, px: i32, py: i32, _facing_right: bool, cam_y: i32) -> Te
         pit_width_px: pit_width,
         pit_far_floor_top: far_top,
         wall_ahead_px: wall_ahead,
+        pit_behind_px: pit_behind,
         scan_px: scan,
     }
 }
@@ -207,8 +232,24 @@ fn observe(game: &Game, generation: u32, hash: bool) -> Obs {
             contact: w[base + ram::ENEMY_CONTACT_DAMAGE],
         });
     }
+    let mut effects = Vec::new();
+    for slot in 0..ram::EFFECT_COUNT {
+        let base = ram::wram_index(ram::EFFECTS_BASE) + slot * ram::EFFECT_STRIDE;
+        if w[base] == 0 || w[base + ram::ENEMY_ID] > 8 {
+            continue;
+        }
+        effects.push(Pickup { slot, kind: w[base + ram::ENEMY_ID], sub: w[base + ram::ENEMY_ID + 1], x: u16::from_le_bytes([w[base + ram::ENEMY_POS_X], w[base + ram::ENEMY_POS_X + 1]]), y: u16::from_le_bytes([w[base + ram::ENEMY_POS_Y], w[base + ram::ENEMY_POS_Y + 1]]), timer: w[base + 0x0C] });
+    }
+    let mut pickups = Vec::new();
+    for slot in 0..ram::ITEM_COUNT {
+        let base = ram::wram_index(ram::PICKUPS_BASE) + slot * ram::ITEM_STRIDE;
+        if w[base] == 0 {
+            continue;
+        }
+        pickups.push(Pickup { slot, kind: w[base + ram::ENEMY_ID], sub: w[base + ram::ENEMY_ID + 1], x: u16::from_le_bytes([w[base + ram::ENEMY_POS_X], w[base + ram::ENEMY_POS_X + 1]]), y: u16::from_le_bytes([w[base + ram::ENEMY_POS_Y], w[base + ram::ENEMY_POS_Y + 1]]), timer: w[base + 0x0C] });
+    }
     Obs {
-        schema: "mmx-obs/2",
+        schema: "mmx-obs/4",
         generation,
         frame: game.frame_count(),
         mode: [u8_at(w, ram::MODE_D1), u8_at(w, ram::MODE_D2), u8_at(w, ram::STAGE_PHASE), u8_at(w, ram::MODE_D4)],
@@ -232,6 +273,9 @@ fn observe(game: &Game, generation: u32, hash: bool) -> Obs {
             charge: w[ram::wram_index(ram::X_BASE) + 0x58],
         },
         enemies,
+        pickups,
+        effects,
+        shots: ((0..ram::ITEM_COUNT).filter(|i| w[ram::wram_index(ram::ITEMS_BASE) + i * ram::ITEM_STRIDE] != 0).count() + (0..ram::SHOT_COUNT).filter(|i| w[ram::wram_index(ram::SHOTS_BASE) + i * ram::SHOT_STRIDE] != 0).count()) as u8,
         terrain: terrain(game, u16_at(w, ram::X_POS_X) as i32, u16_at(w, ram::X_POS_Y) as i32, u8_at(w, ram::X_FACING) & 0x40 != 0, u16_at(w, ram::CAMERA_Y) as i32),
         pad1_held: u16_at(w, ram::PAD1_HELD),
         checksum: format!("{:016x}", mmx_core::netgame::net_checksum(game)),
@@ -317,6 +361,7 @@ fn main() {
                     "obs_schema": "mmx-obs/2",
                     "game": {
                         "title": info.title, "region": info.region_name(), "version": info.version,
+                        "backend": game.backend().name(), "backend_id": game.backend_identity(),
                         "sha256": info.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                         "timing": format!("{:?}", game.timing()), "fps": game.fps(),
                         "overclock": format!("{overclock:?}"), "players": 1, "coop": false,
@@ -365,6 +410,10 @@ fn main() {
                 None => Err("path required".into()),
             },
             // Debug: collision classes over a rectangle, one row per 16 px, one entry per 8 px.
+            "wram" => match req.path.as_deref() {
+                Some(p) => std::fs::write(p, game.wram()).map(|_| serde_json::json!({"path": p, "frame": game.frame_count()})).map_err(|e| format!("wram: {e}")),
+                None => Err("path required".into()),
+            },
             "terrain_dump" => {
                 let w = game.wram();
                 let x0 = req.p1 as i32; let x1 = req.p2 as i32; let y0 = req.frames.unwrap_or(0) as i32;

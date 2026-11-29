@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Default stays empty: the plain bundle has no WebRTC.
 # Online co-op in the browser: matchbox's WebRTC data channels (web-sys,
-# js-sys, wasm-bindgen-futures). wasm32 needs no C toolchain.
+# js-sys, wasm-bindgen-futures).
 netplay = ["mmx-net/matchbox"]
 
 [dependencies]
@@ -20,7 +20,3 @@ mmx-core = { path = "../mmx-core" }
 mmx-net = { path = "../mmx-net" }
 wasm-bindgen = "0.2"
 
-# rand (via vendored jgenesis-common) pulls getrandom; on wasm32 it needs the
-# JS backend or the final link has no entropy source.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }

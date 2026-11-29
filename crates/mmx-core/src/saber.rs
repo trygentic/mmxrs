@@ -218,7 +218,7 @@ fn pose_len(i: usize) -> u8 {
 }
 
 /// Pose index for swing frame `t` (1-based), `None` past the end.
-fn pose_index(t: u8, air: bool) -> Option<usize> {
+pub(crate) fn pose_index(t: u8, air: bool) -> Option<usize> {
     pose_at(t, air).map(|p| p.0)
 }
 

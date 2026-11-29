@@ -94,7 +94,10 @@ pub struct FitRenderer {
 
 impl FitRenderer {
     pub fn new(p: &pixels::Pixels) -> Self {
-        let device = p.device();
+        Self::new_for_device(p.device(), p.render_texture_format())
+    }
+
+    pub fn new_for_device(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mmx_fit"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -158,7 +161,7 @@ impl FitRenderer {
                 module: &module,
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: p.render_texture_format(),
+                    format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -175,10 +178,22 @@ impl FitRenderer {
         ctx: &pixels::PixelsContext,
         dest: Rect,
     ) {
-        let ext = ctx.texture_extent;
+        self.render_texture(encoder, target, &ctx.device, &ctx.queue, &ctx.texture, dest);
+    }
+
+    pub fn render_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        dest: Rect,
+    ) {
+        let ext = texture.size();
         if self.bind.as_ref().is_none_or(|(e, _)| *e != ext) {
-            let view = ctx.texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mmx_fit"),
                 layout: &self.layout,
                 entries: &[
@@ -193,7 +208,7 @@ impl FitRenderer {
         let pre = |d: u32, t: f32| (d as f32 / t).ceil().max(1.0);
         let locals = [tw, th, pre(dest.w, tw), pre(dest.h, th)];
         let bytes: Vec<u8> = locals.iter().flat_map(|f| f.to_ne_bytes()).collect();
-        ctx.queue.write_buffer(&self.uniforms, 0, &bytes);
+        queue.write_buffer(&self.uniforms, 0, &bytes);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mmx_fit"),

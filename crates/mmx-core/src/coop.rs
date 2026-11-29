@@ -406,7 +406,26 @@ fn local_physics(game: &mut Game) {
     }
 }
 
+/// Retire old follower entries at the OAM-build boundary, before dropping
+/// their shadow mapping. Native menus may already reuse these slots.
+pub(crate) fn retire_follower_oam(game: &mut Game) {
+    if game.wram()[ix(ram::MODE_D2)] != coop_stages::MODE_IN_STAGE { return; }
+    let ranges = std::iter::once(&game.coop).chain(game.extra_coop.iter())
+        .map(|s| (s.p2_oam_base,s.p2_oam_count)).collect::<Vec<_>>();
+    for (base,count) in ranges {
+        for slot in base..(base+count).min(128) {
+            game.wram_mut()[ix(ram::OAM_BUF)+slot*4+1]=OAM_HIDDEN_Y;
+        }
+    }
+    for state in std::iter::once(&mut game.coop).chain(game.extra_coop.iter_mut()) { state.p2_oam_count=0; }
+}
+
 fn local_oam_hide(game: &mut Game) {
+    if !coop_stages::stage_actor_scene(game.wram()) {
+        retire_follower_oam(game);
+        clear_inactive_scene_ownership(game);
+        return;
+    }
     game.local_oam_end = 0;
     game.oam_slots[1] = 0;
     oam_hide(game);
@@ -524,7 +543,11 @@ fn p2_update(game: &mut Game) {
     });
     // B3: remember which slots P2 fired into (the count went up); see `shot_books`.
     if game.coop.p2[OFF_SHOTS] > fired {
-        game.coop.p2_shots |= shots_live(game.wram()) & !live;
+        let spawned = shots_live(game.wram()) & !live;
+        game.coop.p2_shots |= spawned;
+        if spawned != 0 {
+            game.shadow_last_shot[game.local_player_index - 1] = Some(game.frame_count);
+        }
     }
 }
 
@@ -860,7 +883,7 @@ fn p2_display(game: &mut Game) {
         }
     }};
     let need = if game.local_players >= 4 && (boss.is_some() || zero.is_some()) {
-        need.min(crate::zero::FOUR_PLAYER_ART_SLOTS)
+        need.min(crate::zero::player_art_slots(game.player_characters[game.local_player_index]))
     } else {
         need
     };
@@ -877,7 +900,9 @@ fn p2_display(game: &mut Game) {
         // every remaining local player by replacing the game's lowest
         // priority sprites; never replace an earlier co-op player's slots.
         let remaining = game.local_players.saturating_sub(game.local_player_index);
-        let reserve = (127usize.saturating_sub(remaining * crate::zero::FOUR_PLAYER_ART_SLOTS
+        let art_slots: usize = game.player_characters[game.local_player_index..game.local_players]
+            .iter().copied().map(crate::zero::player_art_slots).sum();
+        let reserve = (127usize.saturating_sub(art_slots
             + remaining.saturating_sub(1) * 3)) & !3;
         first = first.min(reserve as u8).max((game.local_oam_end + 3) & !3);
     }
@@ -967,12 +992,13 @@ fn p2_display(game: &mut Game) {
 /// Native menu objects reuse gameplay effect/OAM slots. Their old shadow
 /// ownership must not cause them to run in a follower's player context.
 pub(crate) fn clear_inactive_scene_ownership(game: &mut Game) {
+    let menu = game.wram()[ix(ram::MODE_D2)] != coop_stages::MODE_IN_STAGE;
     for state in std::iter::once(&mut game.coop).chain(game.extra_coop.iter_mut()) {
         state.p2_hidden = true;
         state.p2_fx = 0;
         state.p2_items = 0;
         state.p2_on_obj = 0;
-        state.p2_oam_count = 0;
+        if menu { state.p2_oam_count = 0; }
     }
     game.local_oam_end = 0;
     game.oam_slots = [0;2];
@@ -1031,6 +1057,29 @@ mod tests {
 
     fn wram() -> Box<[u8; 0x20000]> {
         vec![0u8; 0x20000].into_boxed_slice().try_into().unwrap()
+    }
+
+    #[test]
+    fn victory_hides_all_followers_before_releasing_shadow_oam() {
+        let Some(rom) = std::env::var_os("MMX_ROM").and_then(|p| std::fs::read(p).ok()) else { return; };
+        let mut game=Game::from_rom(rom).unwrap();
+        game.wram_mut().fill(0);
+        game.wram_mut()[ix(ram::MODE_D2)]=coop_stages::MODE_IN_STAGE;
+        game.wram_mut()[ix(ram::STAGE_PHASE)]=8;
+        for (i,s) in std::iter::once(&mut game.coop).chain(game.extra_coop.iter_mut()).enumerate(){s.p2_oam_base=80+i*8;s.p2_oam_count=4;}
+        game.wram_mut()[ix(ram::OAM_BUF)..ix(ram::OAM_BUF)+512].fill(100);
+        clear_inactive_scene_ownership(&mut game);
+        assert_eq!(game.coop.p2_oam_count,4,"effect cleanup lost pending OAM retirement");
+        local_oam_hide(&mut game);
+        for base in [80,88,96]{for slot in base..base+4{assert_eq!(game.wram()[ix(ram::OAM_BUF)+slot*4+1],OAM_HIDDEN_Y);}}
+        assert_eq!(game.wram()[ix(ram::OAM_BUF)+79*4+1],100);
+        assert_eq!(game.coop.p2_oam_count,0);
+        // The same hook on a native menu may not erase newly reused slots.
+        game.wram_mut()[ix(ram::MODE_D2)]=0;
+        game.coop.p2_oam_base=80;game.coop.p2_oam_count=4;
+        game.wram_mut()[ix(ram::OAM_BUF)..ix(ram::OAM_BUF)+512].fill(123);
+        local_oam_hide(&mut game);
+        assert!(game.wram()[ix(ram::OAM_BUF)..ix(ram::OAM_BUF)+512].iter().all(|&b|b==123));
     }
 
     #[test]

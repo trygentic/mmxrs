@@ -22,6 +22,10 @@ use crate::boss_data::BossSet;
 /// player can still be displayed on busy Highway frames.
 pub const FOUR_PLAYER_ART_SLOTS: usize = 16;
 
+pub(crate) fn player_art_slots(character: crate::Character) -> usize {
+    if matches!(character, crate::Character::Vile | crate::Character::Sigma) { 20 } else { FOUR_PLAYER_ART_SLOTS }
+}
+
 /// OAM build entry (`JSR` from the object master); once per gameplay frame,
 /// before the coop display slice at `$80:9A86`.
 pub const HOOK_OAM_BUILD: HookId = HookId::OamBuild;
@@ -317,6 +321,51 @@ pub(crate) fn boss_frame(obj: &[u8], set: &BossSet, tick: u64) -> Option<usize> 
 }
 
 
+/// Sigma's ROM art has raised-blade and slash/recovery poses. Keep that
+/// visible sequence on the same timer as his actual melee damage window.
+fn boss_combat_frame(obj: &[u8], set: &BossSet, tick: u64, character: crate::Character, saber: &Saber) -> Option<usize> {
+    let normal = boss_frame(obj, set, tick)?;
+    if set.source == crate::boss_data::BossSource::X3 {
+        let frame = match character {
+            crate::Character::Vile => match obj[2] {
+                0x0c => 13,
+                0x0e => 11 + (tick as usize / 8) % 3,
+                0x14 | 0x20 => 8,
+                _ => normal,
+            },
+            crate::Character::Sigma => {
+                if matches!(obj[2], 0x14 | 0x20) { 1 }
+                else if matches!(obj[2], 0x0c | 0x0e) { 19 }
+                else if let Some(pose) = crate::saber::pose_index(saber.t, saber.air) {
+                    // Native shield/cannon stances follow the existing attack
+                    // window. This art option does not change combat rules.
+                    [13, 14, 15, 16, 0][pose]
+                } else { normal }
+            }
+            _ => normal,
+        };
+        return Some(frame.min(set.frames.len() - 1));
+    }
+    if character == crate::Character::Vile {
+        let frame = match obj[2] {
+            0x0c => Some(22),
+            0x0e => Some(20 + (tick as usize / 4) % 3),
+            0x14 | 0x20 => Some(8),
+            0x00 | 0x02 | 0x0a if crate::bone_animation::shooting_frame(obj) => Some(1),
+            _ => None,
+        };
+        if let Some(frame) = frame.filter(|&f|f<set.frames.len()) { return Some(frame); }
+    }
+    if character == crate::Character::Sigma {
+        if let Some(pose) = crate::saber::pose_index(saber.t, saber.air) {
+            let frame = [15, 16, 19, 20, 4][pose];
+            if frame < set.frames.len() { return Some(frame); }
+        }
+    }
+    Some(normal)
+}
+
+
 fn boss_entries(game: &Game, set: &BossSet, obj: &[u8], sprites: &[Sprite], attr: u8) -> Vec<([u8; 4], u8)> {
     let w = game.wram();
     let cam = |a: u32| u16::from_le_bytes([w[ix(a)], w[ix(a) + 1]]);
@@ -326,15 +375,29 @@ fn boss_entries(game: &Game, set: &BossSet, obj: &[u8], sprites: &[Sprite], attr
     sprites.iter().filter_map(|s| oam_entry(s, origin, right, attr)).collect()
 }
 
-/// Draw a selected X1 boss in an isolated local-player display slice.
+/// The current shadow boss at the shifted margin camera. Its normal OAM
+/// pass already filled the private tile page, even if every piece was culled.
+pub(crate) fn boss_margin_entries(game: &Game, set: &BossSet) -> Vec<([u8;4],u8)> {
+    let character=game.player_characters[game.local_player_index];
+    let Some(f)=boss_combat_frame(&game.coop.p2,set,game.frame_count(),character,&game.coop.saber) else {return Vec::new()};
+    let attr=game.coop.p2[0x11]&0x30 | (game.coop.zero_palette&7)<<1;
+    let budget=if game.local_players>=4 {player_art_slots(character)} else {usize::MAX};
+    boss_entries(game,set,&game.coop.p2,&set.sprites_within(f,budget),attr)
+}
+
+/// Draw selected X1/X3 boss art in an isolated local-player display slice.
 pub fn emit_boss(game: &mut Game, set: &BossSet, first: u8, pal: u8, page: u8) -> u8 {
     let obj = game.coop.p2;
-    let Some(f) = boss_frame(&obj, set, game.frame_count()) else { return first };
+    let Some(f) = boss_combat_frame(&obj, set, game.frame_count(), game.player_characters[game.local_player_index], &game.coop.saber) else { return first };
     // Always refresh: another local player may have used the page earlier in
     // the frame, and a saved state can restore older page contents.
     crate::p2tiles::fill_page(game, usize::from(page) * crate::p2tiles::SHADOW_WORDS, &set.page(f));
     let attr = obj[0x11] & 0x30 | (pal & 7) << 1;
-    let budget = if game.local_players >= 4 { FOUR_PLAYER_ART_SLOTS } else { usize::MAX };
+    // Vile's clean native run/air layouts use up to 19 pieces. A 16-piece
+    // cap would discard real limbs from the original sprites.
+    let budget = if game.local_players >= 4 {
+        player_art_slots(game.player_characters[game.local_player_index])
+    } else { usize::MAX };
     let entries = boss_entries(game, set, &obj, &set.sprites_within(f, budget), attr);
     let entries = &entries[..entries.len().min(128 - usize::from(first))];
     let last = write_entries(game, first, entries);
@@ -428,7 +491,7 @@ pub(crate) fn margin_entries(game: &mut Game, set: &ZeroSet) -> Vec<([u8; 4], u8
         e.extend(slash_entries(game, set, &p2, &saber, 0, attr).into_iter().map(|(e, h)| (e, h, 2)));
     }
     if game.coop.zero_frame == f as u16 {
-        e.extend(frame_entries(game, set, &p2, f, attr).into_iter().map(|(e, h)| (e, h, 0)));
+        e.extend(frame_entries(game, set, &p2, f, attr).into_iter().map(|(e, h)| (e, h, crate::p2tiles::body_page(game))));
     }
     e
 }
@@ -502,7 +565,7 @@ fn p1_custom_art(game: &Game) -> bool {
 fn emit_p1_boss(game: &mut Game, set: &BossSet) {
     let b = ix(ram::X_BASE);
     let obj: [u8; ram::X_BLOCK_LEN] = game.wram()[b..b + ram::X_BLOCK_LEN].try_into().unwrap();
-    let Some(f) = boss_frame(&obj, set, game.frame_count()) else { return };
+    let Some(f) = boss_combat_frame(&obj, set, game.frame_count(), game.player_characters[0], &game.coop.p1.saber) else { return };
     crate::p2tiles::fill_page(game, crate::p2tiles::SHADOW_WORDS, &set.page(f));
     let entries = boss_entries(game, set, &obj, &set.frames[f].sprites, obj[0x11] & 0x3E);
     write_p1_entries(game, &entries, 1);
@@ -675,6 +738,9 @@ fn p2_flash_end(game: &mut Game) {
 
 /// [`HOOK_OAM_BUILD`]: P2's palette, and a fresh P2 slot mask for this frame.
 fn oam_build(game: &mut Game) {
+    if !crate::coop_stages::stage_actor_scene(game.wram()) {
+        crate::coop::retire_follower_oam(game);
+    }
     crate::p2tiles::clear_slots(game);
     if !crate::coop_stages::stage_actor_scene(game.wram()) {
         crate::coop::clear_inactive_scene_ownership(game);
@@ -814,6 +880,7 @@ mod tests {
     fn boss_pose_follows_x_action() {
         let frame = crate::zero_data::Frame { name: "t", sprites: Vec::new(), tiles_used: Vec::new() };
         let mut set = BossSet {
+            source: crate::boss_data::BossSource::X1,
             tiles: Vec::new(), palette: [0; 16], frames: vec![frame; 20],
             idle_frame: 4, run_frames: vec![12, 13], jump_frame: Some(17), fall_frame: Some(18),
             y_offset: 0, coverage: Vec::new(),
@@ -842,6 +909,59 @@ mod tests {
         let mut gone = obj(0x00, 0);
         gone[0x0E] = 0;
         assert_eq!(boss_frame(&gone, &set, 0), None);
+    }
+
+    #[test]
+    fn vile_rom_poses_follow_native_player_actions() {
+        let set = BossSet {
+            source: crate::boss_data::BossSource::X1,
+            tiles:vec![],palette:[0;16],frames:(0..32).map(|_|crate::zero_data::Frame{name:"test",sprites:vec![],tiles_used:vec![]}).collect(),
+            idle_frame:0,run_frames:vec![0],jump_frame:Some(5),fall_frame:Some(6),y_offset:0,coverage:vec![],
+        };
+        for (action,frame,velocity,tick,expected) in [(0,0,0,0,0),(0,49,0,0,1),(4,13,0x100,0,0),(4,13,0x100,6,0),(6,32,0x100,0,5),(8,35,0x100,0,6),(0x20,58,0x300,0,8),(0x20,58,0x300,4,8),(0x14,58,0x300,8,8),(0x0e,0,0,4,21),(0x0c,0,0,0,22)] {
+            let mut obj=[0;crate::ram::X_BLOCK_LEN];obj[0x0e]=1;obj[2]=action;obj[0x17]=frame;obj[0x1a..0x1c].copy_from_slice(&(velocity as i16).to_le_bytes());
+            assert_eq!(boss_combat_frame(&obj,&set,tick,crate::Character::Vile,&Saber::default()),Some(expected));
+        }
+    }
+
+    #[test]
+    fn x3_boss_actions_never_select_x1_indices_or_effect_frames() {
+        for character in [crate::Character::Vile, crate::Character::Sigma] {
+            let mut set = BossSet {
+                source: crate::boss_data::BossSource::X3,
+                tiles: vec![], palette: [0;16],
+                frames: (0..45).map(|_|crate::zero_data::Frame{name:"test",sprites:vec![],tiles_used:vec![]}).collect(),
+                idle_frame:0, run_frames:vec![1],jump_frame:Some(4),fall_frame:Some(7),y_offset:0,coverage:vec![],
+            };
+            if character == crate::Character::Vile { set.frames.truncate(16);set.run_frames=vec![0]; }
+            else { set.jump_frame=Some(2);set.fall_frame=Some(6); }
+            let mut obj = [0;crate::ram::X_BLOCK_LEN];obj[0x0e]=1;
+            for (action, vile, sigma) in [(0,0,0),(4,0,1),(6,4,2),(8,7,6),(0x20,8,1),(0x0c,13,19),(0x0e,11,19)] {
+                obj[2]=action;
+                obj[0x1a..0x1c].copy_from_slice(&(if action==0 {0i16}else{0x100i16}).to_le_bytes());
+                assert_eq!(boss_combat_frame(&obj,&set,0,character,&Saber::default()),Some(if character==crate::Character::Vile{vile}else{sigma}));
+            }
+            obj[2]=0;
+            for t in 1..30 {
+                let pose=boss_combat_frame(&obj,&set,0,character,&Saber{t,..Saber::default()}).unwrap();
+                assert!(pose<if character==crate::Character::Vile{16}else{20});
+            }
+        }
+    }
+
+    #[test]
+    fn sigma_attack_poses_follow_the_real_saber_window() {
+        let set = BossSet {
+            source: crate::boss_data::BossSource::X1,
+            tiles: vec![], palette: [0;16], frames: (0..25).map(|_| crate::zero_data::Frame {name:"test",sprites:vec![],tiles_used:vec![]}).collect(),
+            idle_frame:4,run_frames:vec![12,13,14],jump_frame:Some(17),fall_frame:Some(18),y_offset:0,coverage:vec![],
+        };
+        let mut obj = [0;crate::ram::X_BLOCK_LEN];obj[0x0e]=1;
+        for (t, expected) in [(1,15),(5,16),(9,19),(19,20),(23,4)] {
+            let saber = Saber {t,..Default::default()};
+            assert_eq!(boss_combat_frame(&obj,&set,0,crate::Character::Sigma,&saber),Some(expected));
+            assert_eq!(boss_combat_frame(&obj,&set,0,crate::Character::Zero,&saber),Some(4));
+        }
     }
 
     /// `highway-start` with the Hadouken, full HP 32: down, down-forward,

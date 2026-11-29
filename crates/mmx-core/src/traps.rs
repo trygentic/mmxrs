@@ -3,6 +3,11 @@
 //! on LoROM: every routine has one 24-bit address).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Unique across table replacements as well as edits: native trap caches must
+// never mistake a new table with the same number of registrations for the old one.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 use crate::Game;
 
@@ -31,6 +36,7 @@ pub struct TrapInfo {
 
 #[derive(Default)]
 pub struct TrapTable {
+    revision: u64,
     traps: HashMap<u32, TrapInfo>,
     untrapped: HashSet<u32>,
     enabled: bool,
@@ -42,14 +48,16 @@ pub struct TrapTable {
 
 impl TrapTable {
     pub fn new() -> Self {
-        Self { traps: HashMap::new(), untrapped: HashSet::new(), enabled: true, filter: Vec::new() }
+        Self { revision: 0, traps: HashMap::new(), untrapped: HashSet::new(), enabled: true, filter: Vec::new() }
     }
     pub fn register(&mut self, addr: u32, name: &'static str, ret: TrapReturn, body: TrapFn) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.traps.insert(addr & 0xFF_FFFF, TrapInfo { name, ret, body });
         self.filter.resize(1024, 0);
         self.filter[(addr as usize & 0xFFFF) >> 6] |= 1 << (addr & 63);
     }
     pub fn unregister(&mut self, addr: u32) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.traps.remove(&(addr & 0xFF_FFFF));
         self.filter.iter_mut().for_each(|w| *w = 0);
         for a in self.traps.keys() {
@@ -62,6 +70,7 @@ impl TrapTable {
     }
     /// Global kill switch: `false` makes this an oracle (pure emulation).
     pub fn set_enabled(&mut self, on: bool) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.enabled = on;
     }
     pub fn enabled(&self) -> bool {
@@ -69,6 +78,7 @@ impl TrapTable {
     }
     /// A/B: run the original bytes for one address without unregistering.
     pub fn set_untrapped(&mut self, addr: u32, untrapped: bool) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         if untrapped {
             self.untrapped.insert(addr);
         } else {
@@ -94,6 +104,7 @@ impl TrapTable {
     pub fn addrs(&self) -> impl Iterator<Item = u32> + '_ {
         self.traps.keys().copied()
     }
+    pub(crate) fn revision(&self) -> u64 { self.revision }
 }
 
 pub const TRAP_LOG_CAP: usize = 256;

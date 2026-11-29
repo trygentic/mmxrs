@@ -119,7 +119,9 @@ in ignored private asset folders.
 
 The runtime mirrors each sheet relative to its source-facing direction;
 X and X1 Zero's ROM source faces left, while Vile, Sigma, D-Rex and Proto Man
-source art faces right. Bass and the other directional boss art face left.
+source art faces right in these legacy sheets. The native on-foot Vile ROM
+fallback faces left and uses the ROM renderer's normal facing transform.
+Bass and the other directional boss art face left.
 X's `jump`, `fall`, and `wall_jump` use six independently moved layers cut
 from native ROM poses 23–25. Zero's corresponding clips use transformed
 cutouts from X1 ROM airborne pose 21. His dash, climb, and other actions use

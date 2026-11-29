@@ -1,16 +1,12 @@
-//! `Game`: the vendored jgenesis `SnesEmulator` plus trap dispatch at
-//! instruction boundaries. See `docs/traps.md`.
+//! `Game`: the Snes9x host image plus trap dispatch at instruction
+//! boundaries. See `docs/traps.md`.
 
-use std::convert::Infallible;
-
-use jgenesis_common::frontend::{TimingMode, 
-    AudioOutput, Color, ConstantInputPoller, EmulatorTrait, FrameSize, RenderFrameOptions,
-    Renderer, SaveWriter, TickEffect,
+use mmx_snes9x::api::{
+    AudioOutput, Color, FrameSize, P2Tiles, Renderer, SnesEmulatorConfig, SnesInputs, TickEffect,
+    TimingMode, P2_PAGES, P2_PAGE_WORDS,
 };
 use sha2::{Digest, Sha256};
-use snes_config::SnesJoypadState;
-use snes_core::api::{CoprocessorRoms, LegacyMmxSaveState, P2Tiles, SnesEmulator, SnesEmulatorConfig, P2_PAGES, P2_PAGE_WORDS};
-use snes_core::input::{SnesController, SnesInputs};
+use crate::backend::{Emulator as SnesEmulator, CpuSnapshot};
 
 use crate::hooks::{HookId, HookMap};
 use crate::traps::{TrapRecord, TrapReturn};
@@ -128,8 +124,7 @@ pub struct Game {
     /// Wide gameplay (wide_gameplay.rs): a setting, not in save states.
     wide_gameplay: bool,
     pub(crate) emu: SnesEmulator,
-    // ponytail: own copy of the ROM for rom_read (~1.5 MiB); jgenesis only
-    // exposes cartridge reads through &mut (open-bus side effect).
+    // ponytail: own copy of the ROM for rom_read (~1.5 MiB).
     rom: Vec<u8>,
     info: RomInfo,
     /// Where this ROM keeps each hook (`hooks.rs`), resolved at load.
@@ -137,6 +132,8 @@ pub struct Game {
     pub(crate) video: Video,
     audio: Audio,
     pub(crate) frame_count: u64,
+    /// Live-controller diagnostics; excluded from simulation snapshots.
+    pub(crate) shadow_last_shot: [Option<u64>; 3],
     /// `PBR:PC` whose trap check already ran at the current boundary visit;
     /// cleared whenever the CPU is mid-instruction.
     fired_at: Option<u32>,
@@ -171,14 +168,7 @@ impl Video {
 }
 
 impl Renderer for Video {
-    type Err = Infallible;
-    fn render_frame(
-        &mut self,
-        frame_buffer: &[Color],
-        size: FrameSize,
-        _target_fps: f64,
-        _options: RenderFrameOptions,
-    ) -> Result<(), Infallible> {
+    fn render_frame(&mut self, frame_buffer: &[Color], size: FrameSize, _target_fps: f64) {
         self.width = size.width as usize;
         self.height = size.height as usize;
         self.scale = 1;
@@ -188,7 +178,6 @@ impl Renderer for Video {
                 .iter()
                 .map(|c| (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)),
         );
-        Ok(())
     }
 }
 
@@ -196,48 +185,9 @@ impl Renderer for Video {
 struct Audio(Vec<(f32, f32)>);
 
 impl AudioOutput for Audio {
-    type Err = Infallible;
-    fn push_sample(&mut self, l: f64, r: f64) -> Result<(), Infallible> {
+    fn push_sample(&mut self, l: f64, r: f64) {
         self.0.push((l as f32, r as f32));
-        Ok(())
     }
-}
-
-/// MMX has no SRAM: nothing to load, nothing kept.
-struct NoSave;
-
-impl SaveWriter for NoSave {
-    type Err = &'static str;
-    fn load_bytes(&mut self, _: &str) -> Result<Vec<u8>, Self::Err> {
-        Err("no save data")
-    }
-    fn persist_bytes(&mut self, _: &str, _: &[u8]) -> Result<(), Self::Err> {
-        Ok(())
-    }
-    fn load_serialized<D: bincode::Decode<()>>(&mut self, _: &str) -> Result<D, Self::Err> {
-        Err("no save data")
-    }
-    fn persist_serialized<E: bincode::Encode>(&mut self, _: &str, _: E) -> Result<(), Self::Err> {
-        Ok(())
-    }
-}
-
-fn joypad(bits: u16) -> SnesController {
-    let b = |n: u16| bits & (1 << n) != 0;
-    SnesController::Gamepad(SnesJoypadState {
-        b: b(15),
-        y: b(14),
-        select: b(13),
-        start: b(12),
-        up: b(11),
-        down: b(10),
-        left: b(9),
-        right: b(8),
-        a: b(7),
-        x: b(6),
-        l: b(5),
-        r: b(4),
-    })
 }
 
 fn emulator_config(timing: Timing, allow_opposing_directions: bool) -> SnesEmulatorConfig {
@@ -248,7 +198,6 @@ fn emulator_config(timing: Timing, allow_opposing_directions: bool) -> SnesEmula
             Timing::Pal => Some(TimingMode::Pal),
         },
         allow_opposing_joypad_directions: allow_opposing_directions,
-        ..SnesEmulatorConfig::default()
     }
 }
 
@@ -293,8 +242,8 @@ impl Game {
 
     /// Pass Left+Right / Up+Down through to the game as pressed (the
     /// console reads whatever the pad's switches say; a d-pad rocker just
-    /// cannot press both). Off by default, as jgenesis has it: a keyboard
-    /// can press both. Input movies need it on (TASes press both).
+    /// cannot press both). Off by default, since a keyboard can
+    /// press both. Input movies need it on (TASes press both).
     pub fn set_allow_opposing_directions(&mut self, on: bool) {
         self.emu.reload_config(&emulator_config(self.timing, on));
     }
@@ -310,14 +259,16 @@ impl Game {
         Self::load(parse_header(rom, false)?, Timing::Auto)
     }
 
-    fn load((rom, info): (Vec<u8>, RomInfo), timing: Timing) -> Result<Game, RomError> {
+    pub fn from_rom_with_backend(rom: Vec<u8>, timing: Timing, backend: crate::BackendKind) -> Result<Game, RomError> {
+        Self::load_kind(parse_header(rom, true)?, timing, Some(backend))
+    }
+    pub fn backend(&self) -> crate::BackendKind { self.emu.kind() }
+    pub fn backend_identity(&self) -> &'static str { self.emu.identity() }
+    fn load(parsed: (Vec<u8>, RomInfo), timing: Timing) -> Result<Game, RomError> { Self::load_kind(parsed, timing, None) }
+    fn load_kind((rom, info): (Vec<u8>, RomInfo), timing: Timing, kind: Option<crate::BackendKind>) -> Result<Game, RomError> {
         let config = emulator_config(timing, false);
-        let emu = SnesEmulator::create(
-            rom.clone(),
-            config,
-            CoprocessorRoms::none(),
-            &mut NoSave,
-        )
+        let _ = kind;
+        let emu = SnesEmulator::create(rom.clone(), config)
         .map_err(|e| RomError::Emulator(e.to_string()))?;
         Ok(Game {
             traps: TrapTable::new(),
@@ -354,6 +305,7 @@ impl Game {
             },
             audio: Audio::default(),
             frame_count: 0,
+            shadow_last_shot: [None; 3],
             fired_at: None,
             isolated_trace: None,
             isolated_depth: 0,
@@ -451,7 +403,7 @@ impl Game {
         }
     }
 
-    /// Supply extracted X1 boss graphics for a playable character.
+    /// Supply extracted X1 or X3 boss graphics for a playable character.
     pub fn set_boss_set(&mut self, character: crate::character::Character, set: crate::boss_data::BossSet) {
         self.boss_sets.insert(character, std::sync::Arc::new(set));
         // The same OAM hooks serve Zero and boss character art. Registering
@@ -530,6 +482,21 @@ impl Game {
             _ => return None,
         };
         Some((saber.t, saber.air))
+    }
+
+    /// Most recent confirmed projectile creation by a shadow player (1..=3).
+    /// Diagnostic only: cleared on state load and excluded from saved state.
+    #[doc(hidden)]
+    pub fn shadow_last_shot_frame(&self, player: usize) -> Option<u64> {
+        player.checked_sub(1).and_then(|i| self.shadow_last_shot.get(i)).copied().flatten()
+    }
+
+    /// Live native projectile slots owned by this player (diagnostics).
+    #[doc(hidden)]
+    pub fn player_projectile_slots(&self, player: usize) -> u8 {
+        let live = (0..8).fold(0u8, |mask, slot| mask | (u8::from(self.wram()[crate::ram::wram_index(crate::ram::ITEMS_BASE) + slot * crate::ram::ITEM_STRIDE] != 0) << slot));
+        let owned = self.coop.p2_shots | self.extra_coop[0].p2_shots | self.extra_coop[1].p2_shots;
+        live & match player { 0 => !owned, 1 => self.coop.p2_shots, 2 | 3 => self.extra_coop[player-2].p2_shots, _ => 0 }
     }
 
     /// Exact native downward terrain probe relative to the actor's Y.
@@ -679,12 +646,19 @@ impl Game {
         v
     }
 
+    fn tick_emulator(&mut self, inputs: &SnesInputs) -> TickEffect {
+        self.emu.sync_traps(&self.traps);
+        let effect = self.emu.tick(&mut self.video, &mut self.audio, inputs)
+            .expect("Snes9x frame");
+        self.fired_at = None;
+        effect
+    }
     pub fn step(&mut self, pads: Pads) {
         if self.vs_state.as_ref().is_some_and(|vs| vs.round_over) { return; }
         let pads = crate::vs::mask_pads(self, pads);
         let inputs = SnesInputs {
-            p1: joypad(pads.p1),
-            p2: joypad(pads.p2),
+            p1: pads.p1,
+            p2: pads.p2,
         };
         let _t = crate::profile::scope(crate::profile::EMULATOR);
         let mut rendered = false;
@@ -694,15 +668,7 @@ impl Game {
         // save states). The trap check for that boundary runs next step.
         while !(rendered && self.emu.at_instruction_boundary()) {
             self.dispatch_traps();
-            let effect = self
-                .emu
-                .tick(
-                    &mut self.video,
-                    &mut self.audio,
-                    &mut ConstantInputPoller(&inputs),
-                    &mut NoSave,
-                )
-                .expect("frontend sinks are infallible and there is no SRAM");
+            let effect = self.tick_emulator(&inputs);
             rendered |= effect == TickEffect::FrameRendered;
         }
         if self.wide_margin() > 0 {
@@ -733,19 +699,18 @@ impl Game {
     /// [`Game::trace_frame`] calling `each(pc, wram)` at every opcode fetch
     /// (research: `xtask trace --watch`, which bytes an instruction wrote).
     pub fn trace_frame_each(&mut self, pads: Pads, mut each: impl FnMut(u32, &[u8; 0x20000])) {
-        let inputs = SnesInputs { p1: joypad(pads.p1), p2: joypad(pads.p2) };
+        self.emu.set_single_step(true);
+        let inputs = SnesInputs { p1: pads.p1, p2: pads.p2 };
         let mut rendered = false;
         while !(rendered && self.emu.at_instruction_boundary()) {
             self.dispatch_traps();
             if self.emu.at_instruction_boundary() && self.emu.next_tick_fetches_opcode() {
                 each(self.regs().pbr_pc(), self.emu.wram());
             }
-            let effect = self
-                .emu
-                .tick(&mut self.video, &mut self.audio, &mut ConstantInputPoller(&inputs), &mut NoSave)
-                .expect("frontend sinks are infallible and there is no SRAM");
+            let effect = self.tick_emulator(&inputs);
             rendered |= effect == TickEffect::FrameRendered;
         }
+        self.emu.set_single_step(false);
         self.frame_count += 1;
         crate::bone_animation::draw(self);
         self.draw_local_health();
@@ -753,7 +718,8 @@ impl Game {
 
     /// [`Game::trace_frame`] with the master clock at each fetch.
     pub fn trace_frame_mclk(&mut self, pads: Pads) -> Vec<(u32, u64)> {
-        let inputs = SnesInputs { p1: joypad(pads.p1), p2: joypad(pads.p2) };
+        self.emu.set_single_step(true);
+        let inputs = SnesInputs { p1: pads.p1, p2: pads.p2 };
         let mut out = Vec::with_capacity(120_000);
         let mut rendered = false;
         while !(rendered && self.emu.at_instruction_boundary()) {
@@ -761,12 +727,10 @@ impl Game {
             if self.emu.at_instruction_boundary() && self.emu.next_tick_fetches_opcode() {
                 out.push((self.regs().pbr_pc(), self.emu.master_cycles()));
             }
-            let effect = self
-                .emu
-                .tick(&mut self.video, &mut self.audio, &mut ConstantInputPoller(&inputs), &mut NoSave)
-                .expect("frontend sinks are infallible and there is no SRAM");
+            let effect = self.tick_emulator(&inputs);
             rendered |= effect == TickEffect::FrameRendered;
         }
+        self.emu.set_single_step(false);
         self.frame_count += 1;
         crate::bone_animation::draw(self);
         self.draw_local_health();
@@ -776,7 +740,8 @@ impl Game {
     /// [`Game::trace_frame`] with the PPU position (scanline, master cycles
     /// into the line) at each fetch (oracle comparison, tools/oracle-mesen).
     pub fn trace_frame_pos(&mut self, pads: Pads) -> Vec<(u32, u16, u64)> {
-        let inputs = SnesInputs { p1: joypad(pads.p1), p2: joypad(pads.p2) };
+        self.emu.set_single_step(true);
+        let inputs = SnesInputs { p1: pads.p1, p2: pads.p2 };
         let mut out = Vec::with_capacity(120_000);
         let mut rendered = false;
         while !(rendered && self.emu.at_instruction_boundary()) {
@@ -785,12 +750,10 @@ impl Game {
                 let (line, h) = self.emu.ppu_position();
                 out.push((self.regs().pbr_pc(), line, h));
             }
-            let effect = self
-                .emu
-                .tick(&mut self.video, &mut self.audio, &mut ConstantInputPoller(&inputs), &mut NoSave)
-                .expect("frontend sinks are infallible and there is no SRAM");
+            let effect = self.tick_emulator(&inputs);
             rendered |= effect == TickEffect::FrameRendered;
         }
+        self.emu.set_single_step(false);
         self.frame_count += 1;
         crate::bone_animation::draw(self);
         self.draw_local_health();
@@ -813,8 +776,9 @@ impl Game {
         ];
         let max_hp = self.wram()[crate::ram::wram_index(crate::ram::MAX_HP)] & 0x7F;
         let initials = self.player_characters.map(|c| c.label().chars().next().unwrap_or('?').to_ascii_uppercase());
-        crate::coop_hud::draw_four_health_bars_scaled(&mut self.video.pixels, self.video.width,
-            self.video.height, hp, max_hp, initials, self.video.scale);
+        let boss = crate::widescreen::hud_slots(self.wram(), 0).1 != 0;
+        crate::coop_hud::draw_party_health_bars_scaled(&mut self.video.pixels, self.video.width,
+            self.video.height, hp, max_hp, initials, self.video.scale, boss);
     }
 
     /// Fire the trap at `PBR:PC` once per boundary visit. Loops because an
@@ -993,7 +957,8 @@ impl Game {
     pub fn add_p2_tile_slots(&mut self, mask: u128, page: u8) {
         let t = self.emu.p2_tiles();
         let on = |bit: u8, bits: u128| if page & bit != 0 { bits | mask } else { bits & !mask };
-        self.emu.set_p2_tile_slots_4p(t.next_slots | mask, on(1, t.next_page1), on(2, t.next_page2), on(4, t.next_page4));
+        let slots = (t.next_slots | mask, on(1, t.next_page1), on(2, t.next_page2), on(4, t.next_page4));
+        self.emu.set_p2_tile_slots_4p(slots.0, slots.1, slots.2, slots.3);
     }
 
     /// Add `mask` to the pending slots drawn with P2's own sprite palette
@@ -1018,10 +983,11 @@ impl Game {
     /// Select the independent palette for a local player's OAM slots.
     pub fn add_local_palette_slots(&mut self, player_index: usize, mask: u128, colours: [u16; 16]) {
         let t = self.emu.p2_tiles();
+        let (pal, pal3, pal4) = (t.next_pal, t.next_pal3, t.next_pal4);
         match player_index {
-            1 => self.emu.set_p2_palette(t.next_pal | mask, colours),
-            2 => self.emu.set_p3_palette(t.next_pal3 | mask, colours),
-            3 => self.emu.set_p4_palette(t.next_pal4 | mask, colours),
+            1 => self.emu.set_p2_palette(pal | mask, colours),
+            2 => self.emu.set_p3_palette(pal3 | mask, colours),
+            3 => self.emu.set_p4_palette(pal4 | mask, colours),
             _ => {}
         }
     }
@@ -1064,16 +1030,16 @@ impl Game {
     }
 
     /// The whole CPU (and open bus) around a display-only isolated pass.
-    pub(crate) fn cpu_snapshot(&self) -> snes_core::api::CpuSnapshot {
+    pub(crate) fn cpu_snapshot(&self) -> CpuSnapshot {
         self.emu.cpu_snapshot()
     }
 
-    pub(crate) fn restore_cpu_snapshot(&mut self, s: snes_core::api::CpuSnapshot) {
+    pub(crate) fn restore_cpu_snapshot(&mut self, s: CpuSnapshot) {
         self.emu.restore_cpu_snapshot(s);
     }
 
     /// The PPU's margin sprites from the next OAM upload on (display only).
-    pub(crate) fn set_margin_sprites(&mut self, sprites: Vec<snes_core::api::MarginSprite>) {
+    pub(crate) fn set_margin_sprites(&mut self, sprites: Vec<mmx_snes9x::api::MarginSprite>) {
         self.emu.set_margin_sprites(sprites);
     }
 
@@ -1113,7 +1079,7 @@ impl Game {
         self.emu.set_line_record(on);
     }
 
-    pub fn line_regs(&self) -> &[snes_core::api::LineRegs] {
+    pub fn line_regs(&self) -> &[mmx_snes9x::api::LineRegs] {
         self.emu.line_regs()
     }
 
@@ -1150,7 +1116,7 @@ impl Game {
     }
 
     pub fn set_regs(&mut self, r: Registers) {
-        self.emu.set_cpu_registers(wdc65816_emu::core::Registers {
+        self.emu.set_cpu_registers(mmx_snes9x::api::Registers {
             a: r.a,
             x: r.x,
             y: r.y,
@@ -1171,17 +1137,6 @@ impl Game {
     /// Master clocks since power-on (debug: oracle traces).
     pub fn master_cycles(&self) -> u64 {
         self.emu.master_cycles()
-    }
-
-    /// Start (`true`) or stop recording SPC700 instruction starts on this thread
-    /// (debug: oracle traces). [`Game::spc_trace_take`] drains them.
-    pub fn spc_trace(on: bool) {
-        snes_core::api::SPC_TRACE.with(|t| *t.borrow_mut() = on.then(Vec::new));
-    }
-
-    /// The SPC700 instruction starts recorded so far, `(PC, SPC cycle since thread start)`.
-    pub fn spc_trace_take() -> Vec<(u16, u64)> {
-        snes_core::api::SPC_TRACE.with(|t| t.borrow_mut().as_mut().map(std::mem::take).unwrap_or_default())
     }
 
     /// PPU position `(scanline, master clocks into the line)` (debug: oracle traces).
@@ -1275,6 +1230,7 @@ impl Game {
             }
             // One CPU tick (the sentinel check inside is the same as ours).
             self.emu.run_cpu_isolated(sentinel, 1);
+            self.fired_at = None;
         };
         self.isolated_depth -= 1;
         self.set_regs(saved);
@@ -1379,8 +1335,7 @@ impl Game {
     /// docs/savestates.md.
     pub fn save_state(&self) -> Vec<u8> {
         let cfg = bincode::config::standard();
-        let state = (self.emu.to_legacy_mmx_save_state(), self.frame_count, self.fired_at);
-        let mut v = bincode::encode_to_vec(state, cfg).expect("save state encodes");
+        let mut v = self.emu.encode_prefix(self.frame_count, self.fired_at);
         v.extend(P2_TILES_MAGIC);
         v.extend(bincode::encode_to_vec(self.emu.p2_tiles(), cfg).expect("p2 tiles encode"));
         let coop = bincode::encode_to_vec(&self.coop, cfg).expect("coop state encodes");
@@ -1474,8 +1429,7 @@ impl Game {
     /// Frame count, tile-page marker and co-op state of a save state.
     pub fn state_info(s: &[u8]) -> Result<StateInfo, String> {
         let cfg = bincode::config::standard();
-        let ((_, frame_count, _), n): ((LegacyMmxSaveState, u64, Option<u32>), _) =
-            bincode::decode_from_slice(s, cfg).map_err(|e| e.to_string())?;
+        let (frame_count, _, n) = SnesEmulator::prefix_info(s)?;
         let tiles = [P2_TILES_MAGIC, P2_TILES_MAGIC_V6, P2_TILES_MAGIC_V5, P2_TILES_MAGIC_V4, P2_TILES_MAGIC_V3, P2_TILES_MAGIC_V2]
             .into_iter()
             .find(|m| s[n..].starts_with(m.as_slice()))
@@ -1504,9 +1458,7 @@ impl Game {
         let mut extra_coop = None;
         let mut vs_state = None;
         let mut pending_shot = (false, None);
-        let ((state, frame_count, fired_at), n): ((LegacyMmxSaveState, u64, Option<u32>), _) =
-            bincode::decode_from_slice(s, cfg).map_err(|e| e.to_string())?;
-        self.emu.load_state(state.into());
+        let (frame_count, fired_at, n) = self.emu.load_prefix(s)?;
         if let Some(tail) = s[n..].strip_prefix(P2_TILES_MAGIC.as_slice()) {
             let (t, m) = bincode::decode_from_slice(tail, cfg).map_err(|e| e.to_string())?;
             self.emu.set_p2_tiles(t);
@@ -1566,6 +1518,7 @@ impl Game {
             self.emu.set_p2_tiles(P2Tiles::default());
         }
         self.frame_count = frame_count;
+        self.shadow_last_shot = [None; 3];
         self.fired_at = fired_at;
         (self.active_shot_initial, self.active_shot_extra) = pending_shot;
         self.bone_states = [crate::bone_animation::State::default(); 4];
@@ -1652,7 +1605,10 @@ mod contact_bounds_tests {
         let hw = i32::from(shot[crate::saber::BOX_AT+2]);
         let hh = i32::from(shot[crate::saber::BOX_AT+3]);
         assert_eq!(game.object_contact_bounds(base as u16),Some([x-hw,y-hh,x+hw+1,y+hh+1]));
-        // The real Bee bomb's temporary frontal attack box can be predicted
+        // Explicit box fixture: ROM revisions need not use the same address.
+        let offset = (0x06usize << 15) | (0xcd5c & 0x7fff);
+        game.rom[offset..offset + 4].copy_from_slice(&[(-26i8) as u8, 6, 15, 4]);
+        // The Bee bomb's temporary frontal attack box can be predicted
         // without changing the object's resting collider or live state.
         assert_eq!(game.object_contact_bounds_with_box(base as u16,0xcd5c),Some([x+11,y+2,x+42,y+11]));
         assert_eq!(u16::from_le_bytes([game.wram()[base+0x20],game.wram()[base+0x21]]),pointer);
@@ -1662,6 +1618,8 @@ mod contact_bounds_tests {
     fn native_contact_bounds_mirror_signed_x_and_ignore_sprite_offset() {
         let Some(rom) = std::env::var_os("MMX_ROM").and_then(|p| std::fs::read(p).ok()) else { return; };
         let mut game = Game::from_rom(rom).unwrap();
+        // Define the fixture explicitly; power-on WRAM is backend-specific.
+        game.wram_mut().fill(0);
         // A box fixture uses the actual LoROM/bank-$86 lookup; no CPU is run.
         let pointer = 0x9000u16;
         let offset = ((0x86usize & 0x7f) << 15) | usize::from(pointer & 0x7fff);

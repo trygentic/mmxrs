@@ -31,7 +31,7 @@ use crate::{Timing, coop, Game, Overclock, Pads, RomError};
 /// delay; docs/oracle.md). 8: the saber needs the arm part, the wave (the
 /// state's `WAVE` tail), the capsule dialog (docs/zero-upgrades.md), and
 /// the loaded Zero art in the id (sprite packs, docs/sprite-packs.md).
-const NET_REVISION: u64 = 8;
+const NET_REVISION: u64 = 14;
 
 /// Rollback save state: [`Game::save_state`] (co-op state included).
 pub fn net_save(game: &Game) -> Vec<u8> {
@@ -70,6 +70,7 @@ pub fn trapset_id(game: &Game) -> u64 {
     let art = game.zero_set().map(|s| format!("{s:?}")).unwrap_or_default();
     hash_state(&[
         &NET_REVISION.to_le_bytes(),
+        game.backend_identity().as_bytes(),
         &bytes,
         art.as_bytes(),
         &[u8::from(game.zero_set().is_some()), u8::from(game.p1_zero()), game.timing() as u8, game.overclock() as u8],

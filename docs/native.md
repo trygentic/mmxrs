@@ -6,9 +6,10 @@ changes the game, so online both players need it or the handshake refuses; `--ov
 the SNES CPU 1.5x/2x as fast so busy scenes stop slowing down, **default 2x**, `--overclock off` restores the
 original slowdown; it changes the game too, online both
 players need the same; docs/widescreen.md "Slowdown and overclock")
-(`--rom` falls back to `$MMX_ROM`, `--x3-rom` to `$MMX_X3_ROM`; default scale 3).
-`--x3-rom` takes your Mega Man X3 (USA) image: P2 is drawn as X3 Zero and P2's
-X swings the saber (docs/zero.md "Playing as Zero"); online, both peers need it.
+(`--rom` falls back to `$MMX_ROM`; X3 art requires explicit `--x3-rom`; default scale 3).
+`--x3-rom` takes your Mega Man X3 (USA) image: Zero, Vile and Sigma use their
+X3 ROM art. Zero also gets the X3 saber hooks (docs/zero.md "Playing as Zero");
+online, both peers need the same Zero art. Without X3, all three use X1 art.
 `--zero` makes player 1 Zero as well (V swings the saber); it needs the X3 ROM
 (without one mmxrs exits with an error) and, online, both peers must pass it. Pacing follows the audio
 device (~50 ms buffered), online too (one session tick per frame of audio;
@@ -34,7 +35,7 @@ after a round to fight again. `--vs-stage ID` presets the arena cursor; IDs
 are `highway`, `octopus`, `chameleon`, `armadillo`, `mammoth`, `eagle`,
 `mandrill`, `kuwanger`, and `penguin`. VS is local only; players 3 and 4 need
 gamepads. The animation sheets include Bass and Proto Man, who have no X1 ROM
-sprites. Vile looks best with the on-foot PNG described below.
+sprites extracted from the supplied ROM.
 For an unattended match, add `--vs-bots`: the configured fighters and
 `--vs-stage` arena start directly. Bots use normal movement and attack
 inputs, show the round winner for 90 frames, then start the next round.
@@ -55,12 +56,17 @@ missing sheet for a ROM character keeps its ROM art. Bass and Proto Man use
 user-supplied sheets and require them in the pack. Four-player HP bars appear
 vertically on the left and right screen edges. Online co-op currently keeps
 player 2 as Zero.
-Vile uses the private on-foot crop at
-`roms/derived/bone_sheets/user_sources/vile_idle.png` even without
-`--bone-sheets`; `--vile-sprite PNG` overrides that path. The crop is private
-art and not part of a release: without it the game prints a note and Vile
-keeps his X1 ROM poses (the boss sprite, larger and with the wrong
-silhouette on foot) rather than refusing to start.
+Vile uses his actual X1 on-foot fortress sprites extracted from the user's
+ROM. X1 has no upright walking cycle for him: ordinary movement currently
+holds his standing pose, and dashing holds his native dash pose. The rejected
+synthesized walk and boost cycle have been removed. No external PNG is loaded
+automatically. `--vile-sprite PNG` remains an explicit local art override;
+no such art is bundled. With `--x3-rom`, Vile's on-foot MK-II set and
+Sigma's humanoid cannon/shield set are extracted from X3 instead. Their native
+jump/fall and held movement/dash stances replace the X1 poses. Neither X3
+boss supplies a conventional upright walk cycle; no synthetic cycle is added.
+Sigma's existing melee gameplay remains unchanged by this art selection.
+Explicit bone-sheet or Vile PNG overrides still take precedence.
 
 For a repeatable recording, pass `--demo-bots --p1-character x
 --p2-character zero --p3-character sigma --p4-character vile`. Demo mode
@@ -168,6 +174,13 @@ pairs with gilrs pad names (`South`, `East`, `West`, `North`, `LeftTrigger`,
 `none` to unbind). Unlisted pad buttons keep the positional default. The same
 spec drives both sources: GameController buttons are matched by position
 (`buttonA` is `South`, and so on). The d-pad and left stick always steer.
+
+`--pad-devices 'P1=DualSense,P2=Pro Controller'` pins players to controllers
+when several are plugged in: `P1..P4=NAME`, where `NAME` is a case-insensitive
+fragment of the controller's name as `--pads` (or the "gamepad connected"
+lines) prints it. A pinned player takes input only from that controller, it is
+pinned again when reconnected, and other controllers never claim that player.
+Unpinned players still join on first press.
 
 | SNES | Xbox | PlayStation | Switch Pro | gilrs | GameController |
 |---|---|---|---|---|---|
@@ -286,3 +299,42 @@ For assisted footage, `--demo-survival` restores low health on living players
 and shortens downed followers' ordinary revive wait to 30 frames. Pit deaths
 still use the ROM and co-op respawn logic. Scripted scenes and versus mode
 are not changed by the assist. Omit this flag for normal damage and revive timing.
+
+## Debug switches
+
+- `MMX_PACE=1`: every redraw prints `pace <ms since the last redraw> <game frames stepped since> <lockK or -> <audio queued ms> <audio rate>` to stderr, and the displays at startup ("Frame pacing" below). `MMX_MONITOR=N` runs borderless fullscreen on display N of that list (pacing tests on another panel).
+
+## Frame pacing
+
+Measured 2026-10-13 with `MMX_PACE=1` (M-series Mac; a 50 Hz ultrawide and
+the built-in 120 Hz ProMotion panel). "Hitch" = a presented game frame more
+than 4 ms early or late against the game's frame period.
+
+- **Default, `--pacing audio`: the audio device's clock steps the game.**
+  A frame is stepped when the unplayed audio falls under 50 ms. That depth
+  used to be the ring's length, which drops by a whole device buffer per
+  callback (12 ms at 512 frames / 44.1 kHz), so the step clock jittered by
+  that much: NTSC ROM on the 120 Hz panel, 41 s, presented frames 9.5 to
+  25 ms apart (p1 / p99), 2338 hitches. `Audio::depth_now()` now estimates
+  the depth continuously (ring + the device's last buffer, minus what has
+  played since that callback): 14.7 to 18.6 ms, 4 hitches, 0 underruns,
+  60.097 fps. On the 50 Hz panel: PAL 0 hitches (stdev 0.97 ms), NTSC 0
+  hitches (stdev 0.93 ms), 0 underruns. The remaining drift against a
+  fixed-rate display is the two clocks' difference (a 60.0988 game on a
+  60.00 panel: one doubled frame per ~10 s).
+- **`--pacing vsync`: one game frame per display refresh** (or per `k`
+  refreshes) when the window's display refreshes within 2% of a multiple
+  of the game's rate, with the audio resample rate bent by up to 0.5% to
+  keep the ring at its target (`LOCK_*` in `app.rs`). This removes the drift
+  doubles on fixed-rate panels: PAL on the 50 Hz ultrawide, redraw interval
+  stdev 0.18 ms (0.38 unlocked), exactly one frame per refresh, 50.000 fps.
+  It is opt-in because variable-refresh panels break it: the ProMotion
+  display delivered 111 redraws/s under its 120 Hz label, the bend
+  saturated, the ring ran down and the device underran in bursts (170 to
+  850 frames/s); the lock now backs off when the measured cadence is 3%
+  off the nominal period and retries 5 s later, but the audio clock paces
+  such panels better (109 hitches locked vs 4 unlocked in 41 s).
+  unverified: a fixed 60 Hz panel with an NTSC ROM, the common case the
+  lock is meant for.
+- A 60 fps game on a 50 Hz panel cannot be smooth in any mode: one
+  refresh in five shows two game frames.
