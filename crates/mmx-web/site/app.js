@@ -1,9 +1,10 @@
 // mmxrs browser shell: ROM drop, canvas blit, AudioWorklet feed, keyboard.
 // Plain ES module, no bundler; loads the wasm-pack `--target web` output from
 // ./pkg/. Shrunk from z2rs crates/z2-web/site/app.js. See docs/web.md.
-import init, { Emu, key_to_pad } from './pkg/mmx_web.js';
-
-const wasm = await init();
+// A hosting page may name another wasm release in #mmx-config; otherwise ./pkg/.
+const release = JSON.parse(document.getElementById('mmx-config')?.textContent || '{}').wasm;
+const { default: init, Emu, key_to_pad } = await import(release?.js ?? './pkg/mmx_web.js');
+const wasm = await init(release ? { module_or_path: release.wasm } : undefined);
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen');
 const ctx = canvas.getContext('2d');
